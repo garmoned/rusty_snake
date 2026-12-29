@@ -136,7 +136,7 @@ impl Tree {
             max_duration: config.max_duration,
             temperature: config.temperature,
             exploration_noise: config.exploration_noise,
-            tie_contempt: utils::read_env("MCTS_TIE_CONTEMPT", 0.35_f64)
+            tie_contempt: utils::read_env("MCTS_TIE_CONTEMPT", 0.25_f64)
                 .clamp(0.0, 0.9),
         }
     }
@@ -1095,7 +1095,7 @@ mod test {
         };
         let mut tree =
             Tree::new_with_evaulator(cfg, board, you, Arc::new(NeutralEval));
-        tree.set_tie_contempt(0.35);
+        tree.set_tie_contempt(0.25);
         let chosen = tree.get_best_move();
         assert_ne!(
             chosen,
