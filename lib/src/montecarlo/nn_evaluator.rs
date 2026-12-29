@@ -152,7 +152,7 @@ fn encode_board_into(
     grid_out: &mut [f32],
     scalars_out: &mut [f32],
     head_mask_out: &mut [f32],
-) {
+) -> f32 {
     debug_assert_eq!(grid_out.len(), NUM_CHANNELS * PLANE_SIZE);
     debug_assert_eq!(scalars_out.len(), SCALAR_DIM);
     debug_assert_eq!(head_mask_out.len(), HEAD_MASK_SLOTS * PLANE_SIZE);
@@ -279,6 +279,12 @@ fn encode_board_into(
     let mut enemy_reachable = 0_i32;
     let mut voronoi_diff = 0_i32;
 
+    // Return a bounded, strictly zero-sum positional advantage in [-0.35, +0.35]
+    // combining Voronoi territory control, diminishing-returns length advantage,
+    // and pocket-pinch safety so mid-game states don't flatten to 0.0.
+    let mut my_voronoi = 0_i32;
+    let mut enemy_voronoi = 0_i32;
+
     for gy in 1..max_y {
         for gx in 1..max_x {
             let idx = gy * BOARD_SIZE + gx;
@@ -302,9 +308,11 @@ fn encode_board_into(
                 );
             }
             if md < ed {
+                my_voronoi += 1;
                 voronoi_diff += 1;
                 set_cell(grid_out, CH_VORONOI, gx, gy, 1.0);
             } else if ed < md {
+                enemy_voronoi += 1;
                 voronoi_diff -= 1;
                 set_cell(grid_out, CH_VORONOI, gx, gy, -1.0);
             }
@@ -385,24 +393,48 @@ fn encode_board_into(
     scalars_out[6] = voronoi_diff as f32 / (11.0 * 11.0);
     scalars_out[7] = my_food_prox;
     scalars_out[8] = enemy_food_prox;
+
+    // Strictly zero-sum (in 2-player) bounded positional advantage in [-0.35, +0.35]:
+    //   - Voronoi area control (penalizes wall-hugging/corner-circling, rewards center/cutoffs)
+    //   - Diminishing-returns length lead (rewards H2H dominance without suicidal bloating)
+    //   - Pocket-safety margin (penalizes entering spaces tighter than 1.5x snake length)
+    let voronoi_total = (my_voronoi + enemy_voronoi).max(1) as f32;
+    let voronoi_ratio = (my_voronoi - enemy_voronoi) as f32 / voronoi_total;
+    let len_adv = ((my_raw_len as f32 - max_enemy_raw_len as f32) / 6.0).tanh();
+    let tightness = |reachable: i32, raw_len: usize| -> f32 {
+        if raw_len == 0 {
+            return 0.0;
+        }
+        let safe_space = (raw_len as f32) * 1.5;
+        if (reachable as f32) < safe_space {
+            (1.0 - (reachable as f32) / safe_space).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
+    let my_tight = tightness(my_reachable, my_raw_len);
+    let enemy_tight = tightness(enemy_reachable, max_enemy_raw_len);
+    (0.20 * voronoi_ratio + 0.15 * len_adv + 0.15 * (enemy_tight - my_tight))
+        .clamp(-0.35, 0.35)
 }
 
 fn encode_batch_with_syms(
     items: &[(&Board, Option<&str>, usize)],
     device: &Device,
-) -> Result<(Tensor, Tensor, Tensor), error::Error> {
+) -> Result<(Tensor, Tensor, Tensor, Vec<f32>), error::Error> {
     let batch = items.len();
     let sample_grid_len = NUM_CHANNELS * PLANE_SIZE;
     let sample_mask_len = HEAD_MASK_SLOTS * PLANE_SIZE;
     let mut grid = vec![0.0_f32; batch * sample_grid_len];
     let mut scalars = vec![0.0_f32; batch * SCALAR_DIM];
     let mut head_masks = vec![0.0_f32; batch * sample_mask_len];
+    let mut pos_values = Vec::with_capacity(batch);
 
     for (i, &(board, perspective, sym)) in items.iter().enumerate() {
         let g_start = i * sample_grid_len;
         let s_start = i * SCALAR_DIM;
         let m_start = i * sample_mask_len;
-        encode_board_into(
+        let pv = encode_board_into(
             board,
             perspective,
             sym,
@@ -410,6 +442,7 @@ fn encode_batch_with_syms(
             &mut scalars[s_start..s_start + SCALAR_DIM],
             &mut head_masks[m_start..m_start + sample_mask_len],
         );
+        pos_values.push(pv);
     }
 
     let grid_tensor = Tensor::from_vec(
@@ -423,7 +456,7 @@ fn encode_batch_with_syms(
         (batch, HEAD_MASK_SLOTS, PLANE_SIZE),
         device,
     )?;
-    Ok((grid_tensor, scalar_tensor, mask_tensor))
+    Ok((grid_tensor, scalar_tensor, mask_tensor, pos_values))
 }
 
 fn encode_batch(
@@ -432,7 +465,8 @@ fn encode_batch(
 ) -> Result<(Tensor, Tensor, Tensor), error::Error> {
     let sym_items: Vec<(&Board, Option<&str>, usize)> =
         items.iter().map(|&(b, p)| (b, p, 0)).collect();
-    encode_batch_with_syms(&sym_items, device)
+    let (g, s, m, _) = encode_batch_with_syms(&sym_items, device)?;
+    Ok((g, s, m))
 }
 
 struct ResBlock {
@@ -730,6 +764,7 @@ impl CommonModel {
         let chunk_size = 256;
         let gamma = utils::read_env("TRAIN_VALUE_GAMMA", 0.96_f32);
         let value_weight = utils::read_env("TRAIN_VALUE_WEIGHT", 2.0_f64);
+        let shaping_scale = utils::read_env("TRAIN_POS_SHAPING_SCALE", 1.0_f32);
         let mut rng = thread_rng();
 
         // Shuffle an index permutation instead of mutating `data` in place so
@@ -754,7 +789,7 @@ impl CommonModel {
                     (&data[idx].board, Some(data[idx].player.as_str()), sym)
                 })
                 .collect();
-            let (batch_tensor, batch_scalar, batch_masks) =
+            let (batch_tensor, batch_scalar, batch_masks, pos_values) =
                 encode_batch_with_syms(&items, &self.device)?;
 
             // Build policy and value targets directly into contiguous buffers.
@@ -777,12 +812,19 @@ impl CommonModel {
                 let p_off = i * 4;
                 policy_targets[p_off..p_off + 4].copy_from_slice(&sym_policy);
 
+                // Horizon-blended value target:
+                //   outcome * gamma^(T-t) + (1 - gamma^(T-t)) * h(s_t)
+                // Terminal outcomes strictly dominate near game end; bounded positional
+                // advantage (Voronoi + length + pocket safety) guides open mid-game play.
                 let discount = gamma.powi(log.turns_to_end as i32);
-                value_targets[i] = match &log.winner {
-                    Some(winner) if *winner == log.player => discount,
-                    Some(_) => -discount,
-                    None => 0.0,
+                let terminal_outcome = match &log.winner {
+                    Some(winner) if *winner == log.player => 1.0_f32,
+                    Some(_) => -1.0_f32,
+                    None => 0.0_f32,
                 };
+                let shaped = terminal_outcome * discount
+                    + (1.0 - discount) * (shaping_scale * pos_values[i]);
+                value_targets[i] = shaped.clamp(-1.0, 1.0);
             }
 
             let policy_targets = Tensor::from_vec(
@@ -1569,6 +1611,16 @@ mod test {
         assert_eq!(c0[CH_ENEMY_BODY], c1[CH_MY_BODY]);
         assert_eq!(c0[CH_ENEMY_HEAD], c1[CH_MY_HEAD]);
         assert_eq!(c0[CH_ENEMY_DECAY], c1[CH_MY_DECAY]);
+
+        // Positional shaping value must be strictly antisymmetric (zero-sum) for 2 snakes
+        // and bounded within [-0.35, +0.35].
+        let (_, _, _, pv0) =
+            encode_batch_with_syms(&[(&board, Some(&id0), 0)], &Device::Cpu)?;
+        let (_, _, _, pv1) =
+            encode_batch_with_syms(&[(&board, Some(&id1), 0)], &Device::Cpu)?;
+        assert!((-0.35..=0.35).contains(&pv0[0]));
+        assert!((-0.35..=0.35).contains(&pv1[0]));
+        assert!((pv0[0] + pv1[0]).abs() < 1e-6);
         Ok(())
     }
 

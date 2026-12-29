@@ -623,8 +623,10 @@ impl Trainer {
                 .collect();
             state = board.execute_turn(&move_refs);
 
-            // Spawn food at most once per full turn (~5% chance).
-            if !state.is_terminal() && random::<u32>() % 20 == 0 {
+            // Official Battlesnake standard/duels food rules: minimumFood=1, foodSpawnChance=15%.
+            if !state.is_terminal()
+                && (board.food.is_empty() || random::<u32>() % 100 < 15)
+            {
                 board.add_food();
             }
             turns += 1;

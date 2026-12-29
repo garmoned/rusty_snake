@@ -1,86 +1,115 @@
-use super::tree::{Dir, SnakeTracker};
+use super::tree::Dir;
 use crate::board::EndState;
 use crate::models::Board;
 use crate::montecarlo::evaulator::MovePolicy;
 
-/// Outcome propagated from a leaf back to the root.
+/// Outcome values propagated from a leaf back to the root in Simultaneous-Move MCTS.
 pub(crate) enum BackpropOutcome {
     /// Terminal win: `winner` receives +1.0, all other snakes receive -1.0.
     Winner(String),
     /// Terminal tie: all snakes receive 0.0.
     Tie,
-    /// Non-terminal heuristic/NN value from `snake_id`'s perspective in [-1, 1].
-    Value { snake_id: String, value: f64 },
+    /// Non-terminal per-snake values in [-1, 1] for snakes alive at the leaf.
+    /// Snakes eliminated before reaching the leaf receive -1.0.
+    PerSnake(Vec<(String, f64)>),
 }
 
+impl BackpropOutcome {
+    pub(crate) fn value_for(&self, snake_id: &str) -> f64 {
+        match self {
+            BackpropOutcome::Winner(winner) => {
+                if winner == snake_id {
+                    1.0
+                } else {
+                    -1.0
+                }
+            }
+            BackpropOutcome::Tie => 0.0,
+            BackpropOutcome::PerSnake(values) => {
+                for (id, val) in values {
+                    if id == snake_id {
+                        return *val;
+                    }
+                }
+                // Snake was eliminated along this branch before reaching the leaf.
+                -1.0
+            }
+        }
+    }
+}
+
+/// Decoupled per-action statistics for a single alive snake at a simultaneous-move node.
+#[derive(Clone)]
+pub(crate) struct SnakeActionStats {
+    pub(crate) snake_id: String,
+    pub(crate) dirs: Vec<Dir>,
+    pub(crate) priors: Vec<f64>,
+    pub(crate) visits: Vec<i32>,
+    pub(crate) total_value: Vec<f64>,
+}
+
+impl SnakeActionStats {
+    pub(crate) fn new(snake_id: String, dirs: Vec<Dir>, priors: Vec<f64>) -> Self {
+        let n = dirs.len();
+        Self {
+            snake_id,
+            dirs,
+            priors,
+            visits: vec![0; n],
+            total_value: vec![0.0; n],
+        }
+    }
+
+    /// Selects an action index using decoupled PUCT (AlphaZero SM-MCTS).
+    pub(crate) fn select_action(&self, parent_sims: f64) -> usize {
+        let sqrt_parent = parent_sims.max(1.0).sqrt();
+        let mut best_idx = 0;
+        let mut best_score = f64::NEG_INFINITY;
+        for i in 0..self.dirs.len() {
+            let n = self.visits[i] as f64;
+            let q = if self.visits[i] == 0 {
+                0.0
+            } else {
+                self.total_value[i] / n
+            };
+            let u = NodeState::C * self.priors[i] * sqrt_parent / (1.0 + n);
+            let score = q + u;
+            if score > best_score {
+                best_score = score;
+                best_idx = i;
+            }
+        }
+        best_idx
+    }
+}
+
+/// A synchronized start-of-turn Battlesnake board node in Simultaneous-Move MCTS.
 #[derive(Clone)]
 pub(crate) struct NodeState {
-    pub(crate) parent: Option<usize>,
-    pub(crate) children: Vec<usize>,
     pub(crate) board_state: Board,
-
-    // The snake who is about to make a move.
-    pub(crate) current_snake: String,
-
-    // The snake who took the move that led to this node.
-    pub(crate) moved_snake: String,
-
-    // The direction just moved in.
-    pub(crate) taken_dir: Dir,
-
+    pub(crate) expanded: bool,
     pub(crate) sims: i32,
-
-    pub(crate) policy_pred: f64,
-
-    // Cached terminal state if this node is terminal.
     pub(crate) terminal_state: Option<EndState>,
-
-    // The total accumulated value for the snake that took a move
-    // to reach this board state.
-    pub(crate) accumulated_v: f64,
+    pub(crate) snake_stats: Vec<SnakeActionStats>,
+    /// Lazily populated `(packed_joint_action_key, child_node_idx)` table.
+    pub(crate) children: Vec<(u64, usize)>,
 }
 
 impl NodeState {
     pub(crate) const C: f64 = 1.5;
 
-    pub fn new_root(board_state: Board, current_snake: String, prev_snake: String) -> Self {
-        NodeState {
-            parent: None,
-            children: Vec::new(),
+    pub(crate) fn new(board_state: Board, terminal_state: Option<EndState>) -> Self {
+        Self {
             board_state,
-            current_snake,
-            moved_snake: prev_snake,
-            taken_dir: (1, 0),
+            expanded: false,
             sims: 0,
-            policy_pred: 1.0,
-            terminal_state: None,
-            accumulated_v: 0.0,
+            terminal_state,
+            snake_stats: Vec::new(),
+            children: Vec::new(),
         }
     }
 
-    pub fn new_child(
-        parent: usize,
-        board_state: Board,
-        current_snake: String,
-        moved_snake: String,
-        taken_dir: Dir,
-        policy_pred: f64,
-    ) -> Self {
-        NodeState {
-            parent: Some(parent),
-            children: Vec::new(),
-            board_state,
-            current_snake,
-            moved_snake,
-            taken_dir,
-            sims: 0,
-            policy_pred,
-            terminal_state: None,
-            accumulated_v: 0.0,
-        }
-    }
-
-    pub fn policy_per_move(policy_vec: &[MovePolicy], dir: (i32, i32)) -> f64 {
+    pub(crate) fn policy_per_move(policy_vec: &[MovePolicy], dir: (i32, i32)) -> f64 {
         for p in policy_vec {
             if p.dir == dir {
                 return p.p;
@@ -89,56 +118,12 @@ impl NodeState {
         0.0
     }
 
-    pub fn apply_outcome(&mut self, outcome: &BackpropOutcome) {
-        match outcome {
-            BackpropOutcome::Winner(winner) => {
-                if self.moved_snake == *winner {
-                    self.accumulated_v += 1.0;
-                } else {
-                    self.accumulated_v -= 1.0;
-                }
-            }
-            BackpropOutcome::Tie => {}
-            BackpropOutcome::Value { snake_id, value } => {
-                if self.moved_snake == *snake_id {
-                    self.accumulated_v += *value;
-                } else {
-                    self.accumulated_v -= *value;
-                }
-            }
-        }
-        self.sims += 1;
-    }
-
-    pub fn sims(&self) -> f64 {
-        self.sims as f64
-    }
-
-    /// PUCT selection value (AlphaZero-style) with terminal-node pruning.
-    pub fn utc_val(&self, parent_sims: f64, _snake_tracker: &SnakeTracker) -> f64 {
-        if let Some(ref terminal) = self.terminal_state {
-            return match terminal {
-                EndState::Winner(winner) => {
-                    if *winner == self.moved_snake {
-                        f64::INFINITY
-                    } else {
-                        f64::NEG_INFINITY
-                    }
-                }
-                EndState::Tie => 0.0,
-                EndState::Playing => panic!("should be terminal"),
-            };
-        }
-
-        let q = if self.sims == 0 {
-            0.0
-        } else {
-            self.accumulated_v / self.sims()
-        };
-        let discover = NodeState::C
-            * self.policy_pred
-            * parent_sims.max(1.0).sqrt()
-            / (1.0 + self.sims());
-        q + discover
+    pub(crate) fn alive_snake_ids(&self) -> Vec<String> {
+        self.board_state
+            .snakes
+            .iter()
+            .filter(|s| !s.is_eliminated())
+            .map(|s| s.id.clone())
+            .collect()
     }
 }
