@@ -1,3 +1,6 @@
 /target
 .env
-/data
+/data/*
+!/data/models/
+/data/models/*
+!/data/models/basic.safetensor

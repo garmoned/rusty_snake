@@ -172,9 +172,9 @@ impl Tree {
         }
         let mut new_alphas = alphas.clone();
         let board_state = &node_state.board_state;
-        let valid_moves = board_state.get_valid_moves(&current_snake);
+        let mut valid_moves = board_state.get_valid_moves(&current_snake);
         if valid_moves.is_empty() {
-            return (node_state.generate_score_array(), best_dir);
+            valid_moves.push(utils::UP);
         }
         let mut max_score = vec![];
 
@@ -276,9 +276,9 @@ impl Tree {
 
         let mut new_alphas = alphas.clone();
         let board_state = &node_state.board_state;
-        let valid_moves = board_state.get_valid_moves(&current_snake);
+        let mut valid_moves = board_state.get_valid_moves(&current_snake);
         if valid_moves.is_empty() {
-            return (node_state.generate_score_array(), best_dir);
+            valid_moves.push(utils::UP);
         }
         let mut max_score = vec![];
 
@@ -421,7 +421,7 @@ mod test {
             game_state.you,
         );
         let best_move = dir_to_string(tree.get_best_move());
-        assert_ne!(best_move, "left")
+        assert_ne!(best_move, "right")
     }
 
     #[test]

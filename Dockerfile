@@ -1,4 +1,4 @@
-FROM rust:1.88-slim AS builder
+FROM rust:1.95-slim-bookworm AS builder
 
 WORKDIR /app
 
@@ -20,5 +20,6 @@ WORKDIR /app
 
 COPY --from=builder /app/target/release/snake_server /usr/local/bin/snake_server
 COPY Rocket.toml ./Rocket.toml
+COPY data/models/basic.safetensor ./data/models/basic.safetensor
 
 CMD ["snake_server"]

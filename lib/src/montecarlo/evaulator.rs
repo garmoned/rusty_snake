@@ -33,6 +33,35 @@ pub trait Evaluator: Send + Sync {
         board: &Board,
         current_snake: &str,
     ) -> Vec<MovePolicy>;
+
+    // Evaluates both policy priors and state value from `current_snake`'s
+    // perspective in a single pass where supported.
+    fn evaluate(
+        &self,
+        board: &Board,
+        current_snake: &str,
+    ) -> (Vec<MovePolicy>, f32) {
+        let policy = self.predict_best_moves(board, current_snake);
+        let value = self.predict_value(board, current_snake, current_snake);
+        (policy, value)
+    }
+
+    // Evaluates a batch of `(board, current_snake)` pairs in a single forward pass
+    // where supported (e.g. GPU neural evaluators).
+    fn evaluate_batch(
+        &self,
+        items: &[(&Board, &str)],
+    ) -> Vec<(Vec<MovePolicy>, f32)> {
+        items
+            .iter()
+            .map(|&(board, snake)| self.evaluate(board, snake))
+            .collect()
+    }
+
+    // Preferred leaf batch size for MCTS virtual-loss batching (1 = unbatched).
+    fn preferred_leaf_batch_size(&self) -> usize {
+        1
+    }
 }
 
 // An evaluator which makes random moves to decide the winner.

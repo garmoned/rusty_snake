@@ -1,0 +1,8 @@
+target/
+.git/
+.env
+log.txt
+data/*
+!data/models/
+data/models/*
+!data/models/basic.safetensor

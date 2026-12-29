@@ -7,14 +7,15 @@ use crate::{
     montecarlo::{nn_evaluator::MultiOutputModel, tree::Tree},
 };
 use candle_nn::AdamW;
+use rand::seq::SliceRandom;
 use rand::{random, Rng};
-use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::mpsc::channel;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 use std::{collections::HashMap, fs};
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
@@ -27,6 +28,9 @@ pub struct MoveLog {
     pub winner: Option<String>,
     // Calculated policy prediction for each move.
     pub policy: Vec<MovePolicy>,
+    // Number of turns remaining from this move until game end (0 = final turn).
+    #[serde(default)]
+    pub turns_to_end: u32,
 }
 pub enum Dir {
     RIGHT,
@@ -97,9 +101,11 @@ impl Iterator for DataIterator {
 }
 
 const RB_SIZE: usize = 50_000;
+const DEFAULT_TRAIN_SAMPLES_PER_BATCH: usize = 4096;
 const WEIGHT_PATH: &str = "./data/models/basic.safetensor";
 const DEFAULT_TRAIN_MCTS_ITERS: i64 = 150;
 const MAX_GAME_TURNS: usize = 500;
+const TEMP_ANNEAL_TURNS: usize = 15;
 
 struct MoveLogger {
     current_game: Vec<MoveLog>,
@@ -118,8 +124,20 @@ impl MoveLogger {
         }
     }
 
-    pub fn get_move_view(&mut self) -> &mut [MoveLog] {
-        self.buffer.make_contiguous()
+    /// Samples up to `max_samples` moves uniformly from the replay buffer without
+    /// modifying the buffer's chronological FIFO order.
+    pub fn sample_training_batch(&self, max_samples: usize) -> Vec<MoveLog> {
+        let len = self.buffer.len();
+        if len == 0 || max_samples == 0 {
+            return Vec::new();
+        }
+        if len <= max_samples {
+            return self.buffer.iter().cloned().collect();
+        }
+        let mut indices: Vec<usize> = (0..len).collect();
+        indices.shuffle(&mut rand::thread_rng());
+        indices.truncate(max_samples);
+        indices.into_iter().map(|i| self.buffer[i].clone()).collect()
     }
 
     // Used to merge two move loggers together after.
@@ -136,23 +154,43 @@ impl MoveLogger {
         self.push_to_buffer(other.buffer.into());
     }
 
+    #[allow(dead_code)]
     pub fn log_move(
         &mut self,
         player: &str,
         board: &Board,
         policy: Vec<MovePolicy>,
     ) {
+        self.log_move_at_turn(player, board, policy, 0);
+    }
+
+    pub fn log_move_at_turn(
+        &mut self,
+        player: &str,
+        board: &Board,
+        policy: Vec<MovePolicy>,
+        turn: u32,
+    ) {
         self.current_game.push(MoveLog {
             player: player.to_string(),
             board: board.clone(),
             winner: None,
             policy,
+            // Temporarily store the move's turn; converted to `turns_to_end` on game finish.
+            turns_to_end: turn,
         });
     }
 
     pub fn log_win(&mut self, winner: &str) {
+        let final_turn = self
+            .current_game
+            .iter()
+            .map(|m| m.turns_to_end)
+            .max()
+            .unwrap_or(0);
         for mv in &mut self.current_game {
             mv.winner = Some(winner.to_string());
+            mv.turns_to_end = final_turn.saturating_sub(mv.turns_to_end);
         }
         self.winners.insert(
             winner.to_owned(),
@@ -172,10 +210,21 @@ impl MoveLogger {
     }
 
     pub fn log_tie(&mut self) {
-        self.current_game.clear();
+        let final_turn = self
+            .current_game
+            .iter()
+            .map(|m| m.turns_to_end)
+            .max()
+            .unwrap_or(0);
+        for mv in &mut self.current_game {
+            mv.turns_to_end = final_turn.saturating_sub(mv.turns_to_end);
+        }
+        let game = std::mem::take(&mut self.current_game);
+        self.push_to_buffer(game);
         self.games_played += 1.0;
     }
 
+    #[allow(dead_code)]
     pub fn print_stats(&self) {
         println!("total games played {}", self.games_played);
 
@@ -214,13 +263,18 @@ impl Agent for NNAgent {
         &self.starting_snake_id
     }
 
-    fn get_best_move_with_policy(
+    fn get_best_move_with_policy_temp(
         &self,
         board: Board,
+        temperature_override: Option<f64>,
     ) -> ((i32, i32), Vec<MovePolicy>) {
         let starting_snake = board.get_snake(&self.starting_snake_id);
+        let mut cfg = self.config.clone();
+        if let Some(t) = temperature_override {
+            cfg.temperature = t;
+        }
         let mut tree = Tree::new_with_evaulator(
-            self.config.clone(),
+            cfg,
             board.clone(),
             starting_snake.clone(),
             self.evaulator.clone(),
@@ -235,10 +289,15 @@ struct BasicAgent {
 }
 
 impl BasicAgent {
+    #[allow(dead_code)]
     pub fn new(snake: String) -> Self {
+        Self::new_with_config(snake, MonteCarloConfig::default())
+    }
+
+    pub fn new_with_config(snake: String, config: MonteCarloConfig) -> Self {
         Self {
             starting_snake_id: snake,
-            config: MonteCarloConfig::default(),
+            config,
         }
     }
 }
@@ -248,13 +307,18 @@ impl Agent for BasicAgent {
         &self.starting_snake_id
     }
 
-    fn get_best_move_with_policy(
+    fn get_best_move_with_policy_temp(
         &self,
         board: Board,
+        temperature_override: Option<f64>,
     ) -> ((i32, i32), Vec<MovePolicy>) {
         let starting_snake = board.get_snake(&self.starting_snake_id);
+        let mut cfg = self.config.clone();
+        if let Some(t) = temperature_override {
+            cfg.temperature = t;
+        }
         let mut tree = Tree::new(
-            self.config.clone(),
+            cfg,
             board.clone(),
             starting_snake.clone(),
         );
@@ -264,9 +328,10 @@ impl Agent for BasicAgent {
 
 trait Agent: Sync + Send {
     fn id(&self) -> &str;
-    fn get_best_move_with_policy(
+    fn get_best_move_with_policy_temp(
         &self,
         board: Board,
+        temperature_override: Option<f64>,
     ) -> ((i32, i32), Vec<MovePolicy>);
 }
 
@@ -375,9 +440,26 @@ pub struct Trainer {
 
     // Shared batched NN evaluator used by parallel self-play agents.
     evaluator: Arc<BatchedNNEvaluator>,
+
+    // Path for saving/loading safetensors weights.
+    weight_path: String,
 }
 
 pub struct GameRun {}
+
+fn benchmark_mc_config() -> MonteCarloConfig {
+    let default = MonteCarloConfig::default();
+    MonteCarloConfig {
+        iterations: utils::read_env("BENCH_MCTS_ITERATIONS", default.iterations),
+        max_duration: utils::read_env(
+            "BENCH_MAX_DURATION_MS",
+            default.max_duration,
+        ),
+        evaulator: crate::config::Evaluator::RANDOM,
+        temperature: 0.0,
+        exploration_noise: 0.0,
+    }
+}
 
 impl Trainer {
     pub fn new(
@@ -386,30 +468,38 @@ impl Trainer {
     ) -> Result<Self, candle_core::error::Error> {
         let mut agents: Vec<Box<dyn Agent + Sync + Send>> = vec![];
 
-        let max_batch = (config.batch_size as usize).clamp(1, 64);
-        let evaluator = Arc::new(BatchedNNEvaluator::new(
-            max_batch,
-            Duration::from_micros(300),
-        )?);
+        let sequential_bench = config.run_mode == RunMode::BenchMark
+            && utils::read_env("BENCH_SEQUENTIAL", 0_usize) != 0;
+        let (max_batch, max_wait) = if sequential_bench {
+            (utils::read_env("MCTS_LEAF_BATCH", 16_usize), Duration::ZERO)
+        } else {
+            (
+                ((config.batch_size as usize) * 16).clamp(16, 128),
+                Duration::from_micros(300),
+            )
+        };
+        let evaluator = Arc::new(BatchedNNEvaluator::new(max_batch, max_wait)?);
         let eval_trait: Arc<dyn Evaluator> = evaluator.clone();
 
         let train_iters =
             utils::read_env("TRAIN_MCTS_ITERATIONS", DEFAULT_TRAIN_MCTS_ITERS);
+        let weight_path = std::env::var("MODEL_PATH")
+            .unwrap_or_else(|_| WEIGHT_PATH.to_string());
 
         if config.run_mode == RunMode::BenchMark {
+            let bench_cfg = benchmark_mc_config();
             for (i, snake) in board.snakes.iter().enumerate() {
                 if i == 0 {
-                    println!(
-                        "Snake with id {} using neural network",
-                        snake.id
-                    );
                     agents.push(Box::from(NNAgent::new(
                         snake.id.clone(),
                         eval_trait.clone(),
-                        MonteCarloConfig::default(),
+                        bench_cfg.clone(),
                     )));
                 } else {
-                    agents.push(Box::from(BasicAgent::new(snake.id.clone())));
+                    agents.push(Box::from(BasicAgent::new_with_config(
+                        snake.id.clone(),
+                        bench_cfg.clone(),
+                    )));
                 }
             }
         } else {
@@ -424,19 +514,26 @@ impl Trainer {
         }
 
         let mut training_model = MultiOutputModel::new()?;
-        let weight_path = Path::new(WEIGHT_PATH);
-        if weight_path.exists() {
+        if Path::new(&weight_path).exists() {
             // Load existing weights into BOTH the training model and the self-play evaluator
             // so resuming training never overwrites prior progress with random weights.
-            training_model.load_weights(WEIGHT_PATH)?;
-            evaluator.load_weights(WEIGHT_PATH).map_err(|e| {
+            training_model.load_weights(&weight_path)?;
+            evaluator.load_weights(&weight_path).map_err(|e| {
                 candle_core::Error::Msg(format!(
                     "Failed to load evaluator weights: {}",
                     e
                 ))
             })?;
+            println!("Loaded existing weights from {}", weight_path);
         }
         let optimiser = training_model.get_optimizer()?;
+
+        println!(
+            "Trainer initialized (train device: {:?}, eval device: {:?}, weights: {})",
+            training_model.device(),
+            evaluator.device(),
+            weight_path
+        );
 
         Ok(Self {
             agents,
@@ -446,19 +543,26 @@ impl Trainer {
             model: training_model,
             optimiser,
             evaluator,
+            weight_path,
         })
     }
 
     fn train(&mut self) -> Result<(), candle_core::error::Error> {
-        let buffer_view = self.move_logger.get_move_view();
-        if buffer_view.is_empty() {
-            println!("Skipping training step: replay buffer is empty");
-            return Ok(());
+        let max_samples = utils::read_env(
+            "TRAIN_SAMPLES_PER_BATCH",
+            DEFAULT_TRAIN_SAMPLES_PER_BATCH,
+        );
+        let epochs: usize = utils::read_env("TRAIN_EPOCHS", 1);
+        for _ in 0..epochs.max(1) {
+            let samples = self.move_logger.sample_training_batch(max_samples);
+            if samples.is_empty() {
+                println!("Skipping training step: replay buffer is empty");
+                return Ok(());
+            }
+            self.model.train(&samples, &mut self.optimiser)?;
         }
-        self.model.train(buffer_view, &mut self.optimiser)?;
-        println!("Training run finished");
 
-        if let Some(parent) = Path::new(WEIGHT_PATH).parent() {
+        if let Some(parent) = Path::new(&self.weight_path).parent() {
             fs::create_dir_all(parent).map_err(|e| {
                 candle_core::Error::Msg(format!(
                     "Failed to create model directory {:?}: {}",
@@ -466,10 +570,10 @@ impl Trainer {
                 ))
             })?;
         }
-        self.model.save_weights(WEIGHT_PATH)?;
+        self.model.save_weights(&self.weight_path)?;
 
         // Reload the batched self-play evaluator with the newly saved weights.
-        self.evaluator.load_weights(WEIGHT_PATH).map_err(|e| {
+        self.evaluator.load_weights(&self.weight_path).map_err(|e| {
             candle_core::Error::Msg(format!(
                 "Failed to reload evaluator weights: {}",
                 e
@@ -477,78 +581,295 @@ impl Trainer {
         })
     }
 
-    fn play_game(&self, move_logger: &mut MoveLogger) {
-        let mut board = if self.config.run_mode == RunMode::Train {
-            randomize_starting_board(&self.init_board)
-        } else {
-            self.init_board.clone()
-        };
+    fn play_game_with_agents(
+        &self,
+        agents: &[Box<dyn Agent + Sync + Send>],
+        anneal_temp: bool,
+        move_logger: &mut MoveLogger,
+    ) -> crate::board::EndState {
+        let mut board = randomize_starting_board(&self.init_board);
         let mut state = board.get_endstate();
         let mut turns = 0;
         while !state.is_terminal() && turns < MAX_GAME_TURNS {
-            for i in 0..self.agents.len() {
-                let agent = &self.agents[i];
-                if board.get_snake(agent.id()).is_eliminated() {
+            // Snapshot the start-of-turn board so every snake chooses simultaneously
+            // from a clean turn boundary without seeing earlier snakes' moves.
+            let turn_board = board.clone();
+            let temp_override = if anneal_temp {
+                Some(if turns < TEMP_ANNEAL_TURNS { 1.0 } else { 0.0 })
+            } else {
+                None
+            };
+            let mut chosen_moves: Vec<(String, (i32, i32))> =
+                Vec::with_capacity(agents.len());
+
+            for agent in agents {
+                if turn_board.get_snake(agent.id()).is_eliminated() {
                     continue;
                 }
-                let is_last = board.is_last_snake(agent.id());
-                // Store the board before the move.
-                let prior_board = board.clone();
-                let move_p = agent.get_best_move_with_policy(board.clone());
-                state = board.execute(agent.id(), move_p.0, is_last);
-                // Log the move that was made on the board.
-                move_logger.log_move(agent.id(), &prior_board, move_p.1);
+                let (dir, policy) = agent
+                    .get_best_move_with_policy_temp(turn_board.clone(), temp_override);
+                move_logger.log_move_at_turn(
+                    agent.id(),
+                    &turn_board,
+                    policy,
+                    turns as u32,
+                );
+                chosen_moves.push((agent.id().to_string(), dir));
+            }
 
-                // Break immediately if the game ended after this move.
-                if state.is_terminal() {
-                    break;
-                }
+            let move_refs: Vec<(&str, (i32, i32))> = chosen_moves
+                .iter()
+                .map(|(id, dir)| (id.as_str(), *dir))
+                .collect();
+            state = board.execute_turn(&move_refs);
 
-                // Spawn food at most once per full turn (~5% chance).
-                if is_last && random::<u32>().is_multiple_of(20) {
-                    board.add_food();
-                }
+            // Spawn food at most once per full turn (~5% chance).
+            if !state.is_terminal() && random::<u32>() % 20 == 0 {
+                board.add_food();
             }
             turns += 1;
         }
-        match state {
+        match &state {
             crate::board::EndState::Winner(winner) => {
-                move_logger.log_win(&winner);
+                move_logger.log_win(winner);
             }
-            crate::board::EndState::Playing => {
-                println!("Reached max turn limit ({}), recording tie", MAX_GAME_TURNS);
+            crate::board::EndState::Playing | crate::board::EndState::Tie => {
                 move_logger.log_tie();
             }
-            crate::board::EndState::Tie => {
-                println!("Ended in a tie");
-                move_logger.log_tie()
-            }
         }
+        state
+    }
+
+    fn play_game(&self, move_logger: &mut MoveLogger) {
+        let anneal = self.config.run_mode == RunMode::Train;
+        self.play_game_with_agents(&self.agents, anneal, move_logger);
     }
 
     pub fn play_batch(&mut self) {
-        // Run the entire batch in parallel.
-        let (sender, reciever) = channel();
-        (0..self.config.batch_size).into_par_iter().for_each_with(
-            sender,
-            |s, _| {
-                let mut move_logger = MoveLogger::new();
-                self.play_game(&mut move_logger);
-                let _ = s.send(move_logger);
-            },
-        );
-        for logs in reciever.into_iter() {
+        let vs_baseline_pct: u64 = utils::read_env("TRAIN_VS_BASELINE_PCT", 0);
+        let train_iters =
+            utils::read_env("TRAIN_MCTS_ITERATIONS", DEFAULT_TRAIN_MCTS_ITERS);
+        let eval_trait: Arc<dyn Evaluator> = self.evaluator.clone();
+        let train_mc_config = MonteCarloConfig::training(train_iters);
+        let baseline_train_cfg = MonteCarloConfig {
+            iterations: utils::read_env("TRAIN_BASELINE_ITERS", 150),
+            max_duration: utils::read_env("TRAIN_BASELINE_MAX_MS", 60),
+            evaulator: crate::config::Evaluator::RANDOM,
+            temperature: 0.0,
+            exploration_noise: 0.0,
+        };
+
+        // Run the batch on scoped OS threads rather than the global Rayon pool
+        // so threads blocking on BatchedNNEvaluator never deadlock candle-core's
+        // CPU Rayon pool.
+        let total_games = self.config.batch_size as usize;
+        let default_workers = thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(8);
+        let num_workers = utils::read_env("TRAIN_WORKERS", default_workers)
+            .max(1)
+            .min(total_games.max(1));
+        let next_idx = AtomicUsize::new(0);
+
+        let worker_loggers: Vec<MoveLogger> = thread::scope(|s| {
+            let mut handles = Vec::with_capacity(num_workers);
+            for _ in 0..num_workers {
+                let eval_trait = eval_trait.clone();
+                let train_mc_config = train_mc_config.clone();
+                let baseline_train_cfg = baseline_train_cfg.clone();
+                let next_idx = &next_idx;
+                let trainer = &*self;
+                handles.push(s.spawn(move || {
+                    let mut local_logger = MoveLogger::new();
+                    loop {
+                        let game_idx =
+                            next_idx.fetch_add(1, Ordering::Relaxed) as u64;
+                        if game_idx >= trainer.config.batch_size {
+                            break;
+                        }
+                        let use_baseline =
+                            trainer.config.run_mode == RunMode::Train
+                                && vs_baseline_pct > 0
+                                && (game_idx * 100)
+                                    / trainer.config.batch_size.max(1)
+                                    < vs_baseline_pct;
+                        if use_baseline
+                            && trainer.init_board.snakes.len() >= 2
+                        {
+                            let nn_seat = (game_idx as usize)
+                                % trainer.init_board.snakes.len();
+                            let mixed_agents: Vec<
+                                Box<dyn Agent + Sync + Send>,
+                            > = trainer
+                                .init_board
+                                .snakes
+                                .iter()
+                                .enumerate()
+                                .map(
+                                    |(idx, snake)| -> Box<
+                                        dyn Agent + Sync + Send,
+                                    > {
+                                        if idx == nn_seat {
+                                            Box::new(NNAgent::new(
+                                                snake.id.clone(),
+                                                eval_trait.clone(),
+                                                train_mc_config.clone(),
+                                            ))
+                                        } else {
+                                            Box::new(
+                                                BasicAgent::new_with_config(
+                                                    snake.id.clone(),
+                                                    baseline_train_cfg.clone(),
+                                                ),
+                                            )
+                                        }
+                                    },
+                                )
+                                .collect();
+                            trainer.play_game_with_agents(
+                                &mixed_agents,
+                                true,
+                                &mut local_logger,
+                            );
+                        } else {
+                            trainer.play_game(&mut local_logger);
+                        }
+                    }
+                    local_logger
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("play_batch worker panicked"))
+                .collect()
+        });
+        for logs in worker_loggers {
             self.move_logger.merge(logs);
         }
         println!(
-            "Finished self play with {} total games played",
-            self.move_logger.games_played
+            "Finished self play: total_games={} buffer_len={}",
+            self.move_logger.games_played,
+            self.move_logger.buffer.len()
+        );
+    }
+
+    /// Runs `num_games` fair seat-swapped games on randomized boards between
+    /// the NN agent and the pure MCTS baseline using identical search budgets.
+    /// Returns `(nn_wins, baseline_wins, ties)`.
+    pub fn run_benchmark_games(
+        &self,
+        num_games: usize,
+        sequential: bool,
+    ) -> (usize, usize, usize) {
+        let bench_cfg = benchmark_mc_config();
+        let eval_trait: Arc<dyn Evaluator> = self.evaluator.clone();
+        let num_snakes = self.init_board.snakes.len();
+        assert!(num_snakes >= 2, "Benchmark requires at least 2 snakes");
+
+        let play_one = |game_idx: usize| -> i8 {
+            let nn_seat = game_idx % num_snakes;
+            let nn_snake_id = self.init_board.snakes[nn_seat].id.clone();
+            let agents: Vec<Box<dyn Agent + Sync + Send>> = self
+                .init_board
+                .snakes
+                .iter()
+                .enumerate()
+                .map(|(idx, snake)| -> Box<dyn Agent + Sync + Send> {
+                    if idx == nn_seat {
+                        Box::new(NNAgent::new(
+                            snake.id.clone(),
+                            eval_trait.clone(),
+                            bench_cfg.clone(),
+                        ))
+                    } else {
+                        Box::new(BasicAgent::new_with_config(
+                            snake.id.clone(),
+                            bench_cfg.clone(),
+                        ))
+                    }
+                })
+                .collect();
+            let mut logger = MoveLogger::new();
+            match self.play_game_with_agents(&agents, false, &mut logger) {
+                crate::board::EndState::Winner(w) if w == nn_snake_id => 1,
+                crate::board::EndState::Winner(_) => -1,
+                _ => 0,
+            }
+        };
+
+        let results: Vec<i8> = if sequential {
+            (0..num_games).map(play_one).collect()
+        } else {
+            let default_workers = thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(8);
+            let num_workers = utils::read_env("BENCH_WORKERS", default_workers)
+                .max(1)
+                .min(num_games.max(1));
+            let next_idx = AtomicUsize::new(0);
+            thread::scope(|s| {
+                let mut handles = Vec::with_capacity(num_workers);
+                for _ in 0..num_workers {
+                    let next_idx = &next_idx;
+                    let play_one = &play_one;
+                    handles.push(s.spawn(move || {
+                        let mut out = Vec::new();
+                        loop {
+                            let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                            if idx >= num_games {
+                                break;
+                            }
+                            out.push(play_one(idx));
+                        }
+                        out
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .flat_map(|h| {
+                        h.join().expect("benchmark worker panicked")
+                    })
+                    .collect()
+            })
+        };
+
+        let nn_wins = results.iter().filter(|&&r| r == 1).count();
+        let baseline_wins = results.iter().filter(|&&r| r == -1).count();
+        let ties = results.iter().filter(|&&r| r == 0).count();
+        (nn_wins, baseline_wins, ties)
+    }
+
+    fn print_benchmark_summary(
+        label: &str,
+        nn_wins: usize,
+        baseline_wins: usize,
+        ties: usize,
+    ) {
+        let total = (nn_wins + baseline_wins + ties).max(1);
+        let decisive = nn_wins + baseline_wins;
+        let win_pct_all = (nn_wins as f64 / total as f64) * 100.0;
+        let win_pct_decisive = if decisive > 0 {
+            (nn_wins as f64 / decisive as f64) * 100.0
+        } else {
+            0.0
+        };
+        println!(
+            "[{}] NN wins: {} | Baseline MCTS wins: {} | Ties: {} | Win rate: {:.1}% overall ({:.1}% decisive)",
+            label, nn_wins, baseline_wins, ties, win_pct_all, win_pct_decisive
         );
     }
 
     pub fn online_train(&mut self) {
+        let bench_every: u64 = utils::read_env("BENCH_EVERY", 0);
+        let bench_games: usize = utils::read_env("BENCH_GAMES", 16);
+        let mut best_win_rate: f64 = -1.0;
+
         for batch_idx in 0..self.config.batches {
+            println!("=== Batch {}/{} ===", batch_idx + 1, self.config.batches);
+            let t0 = Instant::now();
             self.play_batch();
+            let sp_secs = t0.elapsed().as_secs_f64();
+            let t1 = Instant::now();
             // Train on the move data collected during the batch and surface any error.
             if let Err(err) = self.train() {
                 eprintln!(
@@ -558,14 +879,57 @@ impl Trainer {
                 );
                 break;
             }
+            let tr_secs = t1.elapsed().as_secs_f64();
+            println!(
+                "Batch {} timing: self_play={:.2}s train={:.2}s",
+                batch_idx + 1,
+                sp_secs,
+                tr_secs
+            );
+
+            if bench_every > 0 && (batch_idx + 1) % bench_every == 0 {
+                let (nn_w, base_w, ties) =
+                    self.run_benchmark_games(bench_games, false);
+                Self::print_benchmark_summary(
+                    &format!("Bench after batch {}", batch_idx + 1),
+                    nn_w,
+                    base_w,
+                    ties,
+                );
+                let decisive = nn_w + base_w;
+                let rate = if decisive > 0 {
+                    nn_w as f64 / decisive as f64
+                } else {
+                    0.0
+                };
+                if rate >= best_win_rate {
+                    best_win_rate = rate;
+                    let best_path = format!("{}.best", self.weight_path);
+                    if let Err(e) = self.model.save_weights(&best_path) {
+                        eprintln!("Failed to save best checkpoint: {}", e);
+                    } else {
+                        println!(
+                            "Saved new best checkpoint ({:.1}% decisive) to {}",
+                            rate * 100.0,
+                            best_path
+                        );
+                    }
+                }
+            }
         }
     }
 
     pub fn bench_mark(&mut self) {
-        for _ in 0..self.config.batches {
-            self.play_batch();
-        }
-        self.move_logger.print_stats();
+        let total_games = (self.config.batch_size * self.config.batches) as usize;
+        let sequential = utils::read_env("BENCH_SEQUENTIAL", 0_usize) != 0;
+        let bench_cfg = benchmark_mc_config();
+        println!(
+            "Running {} fair seat-swapped benchmark games (sequential={}, iters={}, max_duration={}ms)...",
+            total_games, sequential, bench_cfg.iterations, bench_cfg.max_duration
+        );
+        let (nn_w, base_w, ties) =
+            self.run_benchmark_games(total_games, sequential);
+        Self::print_benchmark_summary("Benchmark", nn_w, base_w, ties);
     }
 
     pub fn run(&mut self) {
@@ -607,6 +971,7 @@ mod tests {
                     p: 0.1,
                 },
             ],
+            turns_to_end: 0,
         };
 
         assert_eq!(move_log.policy_prior(Dir::RIGHT), 0.4);
@@ -625,6 +990,7 @@ mod tests {
             board: board.clone(),
             winner: Some(snake_id.clone()),
             policy: vec![],
+            turns_to_end: 0,
         };
 
         let winner_index = move_log.get_winner_index();
@@ -641,6 +1007,7 @@ mod tests {
             board: board,
             winner: None,
             policy: vec![],
+            turns_to_end: 0,
         };
 
         assert!(move_log.get_winner_index().is_none());
@@ -703,10 +1070,33 @@ mod tests {
         logger.log_move("snake1", &board, policy.clone());
         logger.log_tie();
 
-        // Current game should be cleared
+        // Current game should be cleared and tie moves kept in buffer with winner = None
         assert_eq!(logger.current_game.len(), 0);
         assert_eq!(logger.games_played, 1.0);
-        assert_eq!(logger.buffer.len(), 0); // Ties don't add to buffer
+        assert_eq!(logger.buffer.len(), 1);
+        assert_eq!(logger.buffer[0].winner, None);
+    }
+
+    #[test]
+    fn test_fifo_eviction_preserved_after_sampling() {
+        let mut logger = MoveLogger::new();
+        let board = get_board().board;
+        let policy = vec![MovePolicy {
+            dir: utils::RIGHT,
+            p: 1.0,
+        }];
+
+        for i in 0..20 {
+            logger.log_move(&format!("snake_{}", i), &board, policy.clone());
+            logger.log_win("snake_0");
+        }
+
+        // Sampling must not reorder the underlying replay buffer.
+        let sampled = logger.sample_training_batch(10);
+        assert_eq!(sampled.len(), 10);
+        for i in 0..20 {
+            assert_eq!(logger.buffer[i].player, format!("snake_{}", i));
+        }
     }
 
     #[test]

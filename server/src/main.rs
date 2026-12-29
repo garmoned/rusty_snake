@@ -10,10 +10,11 @@ use snake_lib::config::{Config, Engine, Evaluator as EvaluatorKind};
 use snake_lib::logic;
 use snake_lib::models::GameState;
 use snake_lib::montecarlo::evaulator::Evaluator;
-use snake_lib::montecarlo::nn_evaluator::NNEvaulator;
+use snake_lib::montecarlo::nn_evaluator::BatchedNNEvaluator;
 use std::env;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 struct ServerState {
     config: Config,
@@ -74,13 +75,35 @@ fn rocket() -> _ {
     let config = Config::load();
     let evaluator: Option<Arc<dyn Evaluator>> = match &config.engine {
         Engine::MonteCarlo(mc) if mc.evaulator == EvaluatorKind::NEURAL => {
-            let nn = NNEvaulator::new().expect("Failed to initialize NN");
+            let num_trees: usize = env::var("NUM_TREES")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1)
+                .max(1);
+            let (max_batch, max_wait) = if num_trees <= 1 {
+                (16, Duration::ZERO)
+            } else {
+                ((num_trees * 16).clamp(16, 128), Duration::from_micros(200))
+            };
+            let nn = BatchedNNEvaluator::new(max_batch, max_wait)
+                .expect("Failed to initialize NN");
+            info!(
+                "Initialized batched NN evaluator on {:?} (num_trees={}, max_batch={})",
+                nn.device(),
+                num_trees,
+                max_batch
+            );
             let weight_path = env::var("MODEL_PATH")
                 .unwrap_or_else(|_| "./data/models/basic.safetensor".to_string());
             if Path::new(&weight_path).exists() {
                 info!("Loading neural weights from {}", weight_path);
                 nn.load_weights(&weight_path)
                     .expect("Failed to load neural weights");
+            } else {
+                log::warn!(
+                    "Neural weights not found at {}; running with randomly initialized weights",
+                    weight_path
+                );
             }
             Some(Arc::new(nn))
         }

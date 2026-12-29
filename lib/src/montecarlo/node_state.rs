@@ -41,7 +41,7 @@ pub(crate) struct NodeState {
 }
 
 impl NodeState {
-    pub(crate) const C: f64 = 2.0;
+    pub(crate) const C: f64 = 1.5;
 
     pub fn new_root(board_state: Board, current_snake: String, prev_snake: String) -> Self {
         NodeState {
@@ -125,7 +125,7 @@ impl NodeState {
                         f64::NEG_INFINITY
                     }
                 }
-                EndState::Tie => f64::NEG_INFINITY,
+                EndState::Tie => 0.0,
                 EndState::Playing => panic!("should be terminal"),
             };
         }

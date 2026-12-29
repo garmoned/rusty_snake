@@ -17,3 +17,4 @@ accelerate = ["snake_lib/accelerate"]
 
 [dependencies]
 snake_lib = { path = "../lib" }
+env_logger = "0.9.0"

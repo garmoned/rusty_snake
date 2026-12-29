@@ -30,7 +30,9 @@ steps:
       - "gcr.io/$PROJECT_ID/rustysnake:$COMMIT_SHA"
       - "--region"
       - "us-west2"
-    # Deploy to secondary instance for standard games.
+      - "--update-env-vars"
+      - "ENGINE=monte_carlo,MONTE_CARLO_EVALUATOR=neural,MODEL_PATH=./data/models/basic.safetensor,MONTE_CARLO_MAX_DURATION=380,MONTE_CARLO_ITERATIONS=6000,NUM_TREES=1"
+  # Deploy to secondary instance for standard games.
   - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
     entrypoint: gcloud
     args:
@@ -41,5 +43,8 @@ steps:
       - "gcr.io/$PROJECT_ID/rustysnake:$COMMIT_SHA"
       - "--region"
       - "us-west2"
+      - "--update-env-vars"
+      - "ENGINE=monte_carlo,MONTE_CARLO_EVALUATOR=neural,MODEL_PATH=./data/models/basic.safetensor,MONTE_CARLO_MAX_DURATION=380,MONTE_CARLO_ITERATIONS=6000,NUM_TREES=1"
 images:
   - "gcr.io/$PROJECT_ID/rustysnake:$COMMIT_SHA"
+  - "gcr.io/$PROJECT_ID/rustysnake:latest"
