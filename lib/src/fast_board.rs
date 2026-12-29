@@ -554,7 +554,7 @@ impl FastBoard {
         self.end_state().is_terminal()
     }
 
-    /// Returns `(valid_dir_indices, count)` matching `Board::get_valid_moves`
+    /// Returns `(valid_dir_indices, count)` matching `Board::get_valid_moves_simultaneous`
     /// in exact `utils::DIRECTIONS` order (`UP, DOWN, LEFT, RIGHT`).
     #[inline]
     pub fn valid_moves(&self, snake_idx: usize) -> ([u8; 4], usize) {
@@ -567,25 +567,17 @@ impl FastBoard {
         if (head as usize) >= MAX_CELLS {
             return (out, 0);
         }
-        let my_len = me.len;
 
+        // In simultaneous-move Battlesnake, every alive snake's non-tail segments
+        // (including its current head for len >= 2) remain occupied as body segments
+        // after the turn, so stepping onto any rival's current head is always fatal.
         let mut blocked = 0u128;
         for j in 0..self.num_snakes as usize {
             let other = &self.snakes[j];
             if !other.alive || other.len == 0 {
                 continue;
             }
-            let mut m = other.non_tail_mask();
-            // Moving into a shorter/equal rival's current head is allowed as long as
-            // no other body segment of that rival also occupies the head cell (spawn stack).
-            if j != snake_idx && other.len <= my_len {
-                let oh = other.head();
-                let head_stacked = other.len >= 2 && oh == other.segment(1);
-                if !head_stacked && (oh as usize) < MAX_CELLS {
-                    m &= !(1u128 << oh);
-                }
-            }
-            blocked |= m;
+            blocked |= other.non_tail_mask();
         }
 
         let w = self.width;
@@ -1091,8 +1083,8 @@ mod tests {
                 );
             }
 
-            // Valid moves must match identically.
-            let expected_moves = board.get_valid_moves(&s.id);
+            // Valid moves must match simultaneous-move legality identically.
+            let expected_moves = board.get_valid_moves_simultaneous(&s.id);
             let (fast_dirs, cnt) = fast.valid_moves(i);
             let fast_moves: Vec<(i32, i32)> =
                 fast_dirs[..cnt].iter().map(|&d| idx_to_dir(d)).collect();

@@ -813,6 +813,43 @@ impl Tree {
         }
     }
 
+    fn select_best_deterministic(&self) -> Option<(i32, i32)> {
+        let st = self.target_root_stats()?;
+        if st.num_actions == 0 {
+            return None;
+        }
+        let mut best_slot = 0usize;
+        let mut best_key = (
+            st.visits[0],
+            if st.visits[0] > 0 {
+                st.total_value[0] / st.visits[0] as f64
+            } else {
+                f64::NEG_INFINITY
+            },
+            st.priors[0],
+        );
+        for i in 1..st.num_actions {
+            let key = (
+                st.visits[i],
+                if st.visits[i] > 0 {
+                    st.total_value[i] / st.visits[i] as f64
+                } else {
+                    f64::NEG_INFINITY
+                },
+                st.priors[i],
+            );
+            let better = key.0 > best_key.0
+                || (key.0 == best_key.0
+                    && (key.1 > best_key.1
+                        || (key.1 == best_key.1 && key.2 > best_key.2)));
+            if better {
+                best_key = key;
+                best_slot = i;
+            }
+        }
+        Some(idx_to_dir(st.dir_idxs[best_slot]))
+    }
+
     fn select_move_from_policy(&self, policy: &[MovePolicy]) -> (i32, i32) {
         if policy.is_empty() {
             return (1, 0);
@@ -832,6 +869,9 @@ impl Tree {
                     }
                 }
             }
+        }
+        if let Some(dir) = self.select_best_deterministic() {
+            return dir;
         }
         policy
             .iter()
@@ -1101,6 +1141,82 @@ mod test {
             chosen,
             utils::RIGHT,
             "with tie contempt, equal-length snake should avoid contested H2H tile (5,5)"
+        );
+    }
+
+    #[test]
+    fn test_valid_moves_blocks_adjacent_rival_head_and_breaks_visit_ties_by_q() {
+        use crate::models::Coord;
+
+        // Adjacent heads: Snake 0 at (8,5) (len 5), Snake 1 at (9,5) (len 3).
+        // Even though Snake 0 is longer, moving RIGHT onto (9,5) hits Snake 1's
+        // post-move neck and is guaranteed fatal in simultaneous Battlesnake.
+        let mut board = get_board().board;
+        board.food.clear();
+        board.snakes[0].head = Coord { x: 8, y: 5 };
+        board.snakes[0].body = vec![
+            Coord { x: 8, y: 5 },
+            Coord { x: 7, y: 5 },
+            Coord { x: 6, y: 5 },
+            Coord { x: 5, y: 5 },
+            Coord { x: 4, y: 5 },
+        ];
+        board.snakes[0].length = 5;
+        board.snakes[0].health = 100;
+        board.snakes[0].eliminated_cause = None;
+
+        board.snakes[1].head = Coord { x: 9, y: 5 };
+        board.snakes[1].body = vec![
+            Coord { x: 9, y: 5 },
+            Coord { x: 9, y: 4 },
+            Coord { x: 8, y: 4 },
+        ];
+        board.snakes[1].length = 3;
+        board.snakes[1].health = 100;
+        board.snakes[1].eliminated_cause = None;
+
+        let fast = FastBoard::try_from_board(&board).unwrap();
+        let (dirs, cnt) = fast.valid_moves(0);
+        let valid: Vec<(i32, i32)> =
+            dirs[..cnt].iter().map(|&d| idx_to_dir(d)).collect();
+        assert!(
+            !valid.contains(&utils::RIGHT),
+            "valid_moves must exclude stepping onto adjacent rival head (9,5): {:?}",
+            valid
+        );
+        assert_eq!(
+            valid,
+            board.get_valid_moves_simultaneous(&board.snakes[0].id)
+        );
+
+        // Verify deterministic visit-tie breaking prefers higher Q-value (not last slot).
+        let you = board.snakes[0].clone();
+        let cfg = MonteCarloConfig {
+            iterations: 1,
+            max_duration: 0,
+            evaulator: EvaluatorKind::NEURAL,
+            temperature: 0.0,
+            exploration_noise: 0.0,
+        };
+        let mut tree = Tree::new_with_evaulator(
+            cfg,
+            board,
+            you,
+            Arc::new(NNEvaulator::new().unwrap()),
+        );
+        tree.nodes[0].expanded = true;
+        tree.nodes[0].snake_stats = vec![SnakeActionStats {
+            snake_idx: 0,
+            dir_idxs: [utils::UP_IDX as u8, utils::DOWN_IDX as u8, 0, 0],
+            priors: [0.6, 0.4, 0.0, 0.0],
+            visits: [10, 10, 0, 0],
+            total_value: [4.0, -3.0, 0.0, 0.0],
+            num_actions: 2,
+        }];
+        assert_eq!(
+            tree.select_best_deterministic(),
+            Some(utils::UP),
+            "visit tie (10 vs 10) must break by higher Q-value (+0.4 vs -0.3)"
         );
     }
 }

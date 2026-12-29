@@ -137,6 +137,52 @@ impl Board {
         dirs
     }
 
+    /// Valid moves for simultaneous-move Battlesnake from a start-of-turn board.
+    /// Unlike sequential minimax, every alive snake's current head (`body[0]` for
+    /// `len >= 2`) becomes its neck on the next turn, so moving onto any rival's
+    /// current head is guaranteed fatal and excluded.
+    pub fn get_valid_moves_simultaneous(
+        &self,
+        snake_id: &str,
+    ) -> Vec<(i32, i32)> {
+        let mut dirs = Vec::with_capacity(4);
+        let snake = self.get_snake(snake_id);
+        if snake.is_eliminated() {
+            return dirs;
+        }
+
+        let head = &snake.head;
+        let width = self.width();
+        let height = self.height();
+        for dir in utils::DIRECTIONS {
+            let coord = Coord {
+                x: head.x + dir.1,
+                y: head.y + dir.0,
+            };
+            if !coord.in_bounds(width, height) {
+                continue;
+            }
+            let blocked = self.snakes.iter().any(|other| {
+                if other.is_eliminated() {
+                    return false;
+                }
+                let blen = other.body.len();
+                let tail_is_stacked = blen >= 2
+                    && other.body[blen - 1].intersect(&other.body[blen - 2]);
+                other.body.iter().enumerate().any(|(idx, seg)| {
+                    if idx + 1 == blen && !tail_is_stacked {
+                        return false;
+                    }
+                    seg.intersect(&coord)
+                })
+            });
+            if !blocked {
+                dirs.push(dir);
+            }
+        }
+        dirs
+    }
+
     pub fn intersect_any_snake_body(
         &self,
         coord: &Coord,

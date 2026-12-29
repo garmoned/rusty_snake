@@ -229,7 +229,7 @@ impl Evaluator for RREvaulator {
                 if snake.is_eliminated() {
                     continue;
                 }
-                let valid = board_copy.get_valid_moves(&snake.id);
+                let valid = board_copy.get_valid_moves_simultaneous(&snake.id);
                 let dir = valid.choose(&mut rng).copied().unwrap_or(utils::UP);
                 chosen.push((snake.id.clone(), dir));
             }
