@@ -1,13 +1,12 @@
-use rand::seq::SliceRandom;
+use rand::Rng;
 use std::{
     collections::HashMap,
-    rc::Rc,
     sync::Arc,
-    sync::Mutex,
     time::{Duration, Instant},
 };
 
 use crate::{
+    board::EndState,
     config::MonteCarloConfig,
     models::{Battlesnake, Board},
     montecarlo::{
@@ -17,13 +16,18 @@ use crate::{
     utils::{self},
 };
 
-use super::node_state::NodeState;
+use super::node_state::{BackpropOutcome, NodeState};
 
 pub type Dir = (i32, i32);
 
 pub struct Tree {
-    root: NodeState,
+    nodes: Vec<NodeState>,
+    snake_tracker: Arc<SnakeTracker>,
+    evaluator: Arc<dyn Evaluator>,
+    iterations: i64,
     max_duration: u64,
+    temperature: f64,
+    exploration_noise: f64,
 }
 
 pub struct SnakeTracker {
@@ -51,6 +55,21 @@ impl SnakeTracker {
         &self.snake_vec[next_index % self.snake_vec.len()]
     }
 
+    pub fn get_next_alive_snake<'a>(
+        &'a self,
+        board: &Board,
+        current_snake: &str,
+    ) -> &'a str {
+        let mut next = self.get_next_snake(current_snake);
+        for _ in 0..self.snake_vec.len() {
+            if !board.get_snake(next).is_eliminated() {
+                return next;
+            }
+            next = self.get_next_snake(next);
+        }
+        next
+    }
+
     pub fn get_prev_snake(&self, current_snake: &str) -> &str {
         let current_index = self.snake_map[current_snake];
         let prev_index =
@@ -64,19 +83,30 @@ impl Tree {
         config: MonteCarloConfig,
         mut starting_board: Board,
         starting_snake: Battlesnake,
-        evaluator: Arc<Mutex<dyn Evaluator>>,
+        evaluator: Arc<dyn Evaluator>,
     ) -> Self {
         let starting_snake_id = starting_snake.id.clone();
         utils::fix_snake_order(&mut starting_board, starting_snake);
-        let snake_tracker = Rc::from(SnakeTracker::new(&starting_board));
+        let snake_tracker = Arc::new(SnakeTracker::new(&starting_board));
+        let prev_snake =
+            snake_tracker.get_prev_snake(&starting_snake_id).to_string();
+        let root =
+            NodeState::new_root(starting_board, starting_snake_id, prev_snake);
+        let capacity = if config.iterations > 0 {
+            (config.iterations as usize).min(16_384)
+        } else {
+            1024
+        };
+        let mut nodes = Vec::with_capacity(capacity);
+        nodes.push(root);
         Self {
+            nodes,
+            snake_tracker,
+            evaluator,
+            iterations: config.iterations,
             max_duration: config.max_duration,
-            root: NodeState::new(
-                starting_board,
-                starting_snake_id.clone(),
-                snake_tracker,
-                evaluator,
-            ),
+            temperature: config.temperature,
+            exploration_noise: config.exploration_noise,
         }
     }
 
@@ -87,54 +117,216 @@ impl Tree {
     ) -> Self {
         let starting_snake_id = starting_snake.id.clone();
         utils::fix_snake_order(&mut starting_board, starting_snake);
-        let snake_tracker = Rc::from(SnakeTracker::new(&starting_board));
-        // This can now be potentially swapped out with a neural network evaluator.
-        let evaluator = match config.evaulator {
+        let snake_tracker = Arc::new(SnakeTracker::new(&starting_board));
+        let evaluator: Arc<dyn Evaluator> = match config.evaulator {
             crate::config::Evaluator::RANDOM => {
-                Arc::from(Mutex::from(RREvaulator::new(snake_tracker.clone())))
-                    as Arc<Mutex<dyn Evaluator>>
+                Arc::new(RREvaulator::new(snake_tracker.clone()))
             }
             crate::config::Evaluator::NEURAL => {
-                let mut nn = NNEvaulator::new().unwrap();
+                let nn = NNEvaulator::new().unwrap();
                 let weight_path =
                     std::path::Path::new("./data/models/basic.safetensor");
                 if weight_path.exists() {
                     nn.load_weights(weight_path.to_str().unwrap()).unwrap();
                 }
-                Arc::from(Mutex::from(nn)) as Arc<Mutex<dyn Evaluator>>
+                Arc::new(nn)
             }
         };
+        let prev_snake =
+            snake_tracker.get_prev_snake(&starting_snake_id).to_string();
+        let root =
+            NodeState::new_root(starting_board, starting_snake_id, prev_snake);
+        let mut nodes = Vec::with_capacity(1024);
+        nodes.push(root);
         Self {
+            nodes,
+            snake_tracker,
+            evaluator,
+            iterations: config.iterations,
             max_duration: config.max_duration,
-            root: NodeState::new(
-                starting_board,
-                starting_snake_id.clone(),
-                snake_tracker,
-                evaluator,
-            ),
+            temperature: config.temperature,
+            exploration_noise: config.exploration_noise,
+        }
+    }
+
+    fn select_node(&self) -> usize {
+        let mut idx = 0;
+        while !self.nodes[idx].children.is_empty() {
+            let parent_sims = self.nodes[idx].sims();
+            idx = *self.nodes[idx]
+                .children
+                .iter()
+                .max_by(|&&a, &&b| {
+                    self.nodes[a]
+                        .utc_val(parent_sims, &self.snake_tracker)
+                        .total_cmp(
+                            &self.nodes[b]
+                                .utc_val(parent_sims, &self.snake_tracker),
+                        )
+                })
+                .unwrap();
+        }
+        idx
+    }
+
+    fn expand_node(&mut self, node_idx: usize, add_root_noise: bool) {
+        let end_state = self.nodes[node_idx].board_state.get_endstate();
+        if end_state.is_terminal() {
+            self.nodes[node_idx].terminal_state = Some(end_state);
+            return;
+        }
+
+        // Skip any eliminated snake in multiplayer games.
+        let mut active_snake = self.nodes[node_idx].current_snake.clone();
+        if self.nodes[node_idx]
+            .board_state
+            .get_snake(&active_snake)
+            .is_eliminated()
+        {
+            active_snake = self
+                .snake_tracker
+                .get_next_alive_snake(
+                    &self.nodes[node_idx].board_state,
+                    &active_snake,
+                )
+                .to_string();
+            self.nodes[node_idx].current_snake = active_snake.clone();
+        }
+
+        let valid_moves = self.nodes[node_idx]
+            .board_state
+            .get_valid_moves(&active_snake);
+        if valid_moves.is_empty() {
+            return;
+        }
+
+        let policy_prediction = self.evaluator.predict_best_moves(
+            &self.nodes[node_idx].board_state,
+            &active_snake,
+        );
+
+        let mut priors: Vec<f64> = valid_moves
+            .iter()
+            .map(|&dir| NodeState::policy_per_move(&policy_prediction, dir))
+            .collect();
+
+        // Renormalize policy priors over valid moves.
+        let prior_sum: f64 = priors.iter().sum();
+        if prior_sum > 0.0 {
+            for p in &mut priors {
+                *p /= prior_sum;
+            }
+        } else {
+            let uniform = 1.0 / priors.len() as f64;
+            for p in &mut priors {
+                *p = uniform;
+            }
+        }
+
+        // Mix Dirichlet(1.0) exploration noise at root when configured for self-play.
+        if add_root_noise && self.exploration_noise > 0.0 && priors.len() > 1 {
+            let mut rng = rand::thread_rng();
+            let mut noise: Vec<f64> = (0..priors.len())
+                .map(|_| -rng.gen_range(1e-6_f64..1.0_f64).ln())
+                .collect();
+            let noise_sum: f64 = noise.iter().sum();
+            let eps = self.exploration_noise.clamp(0.0, 1.0);
+            for (p, n) in priors.iter_mut().zip(noise.iter_mut()) {
+                *p = (1.0 - eps) * *p + eps * (*n / noise_sum);
+            }
+        }
+
+        let mut child_indices = Vec::with_capacity(valid_moves.len());
+        let parent_board = self.nodes[node_idx].board_state.clone();
+        for (dir, prior) in valid_moves.into_iter().zip(priors.into_iter()) {
+            let mut new_board = parent_board.clone();
+            new_board.execute_dir(&active_snake, dir);
+            let next_snake = self
+                .snake_tracker
+                .get_next_alive_snake(&new_board, &active_snake)
+                .to_string();
+            let child_idx = self.nodes.len();
+            self.nodes.push(NodeState::new_child(
+                node_idx,
+                new_board,
+                next_snake,
+                active_snake.clone(),
+                dir,
+                prior,
+            ));
+            child_indices.push(child_idx);
+        }
+        self.nodes[node_idx].children = child_indices;
+    }
+
+    fn play_out(&mut self, node_idx: usize) {
+        let end_state = self.nodes[node_idx].board_state.get_endstate();
+        let outcome = match end_state {
+            EndState::Winner(winner) => {
+                self.nodes[node_idx].terminal_state =
+                    Some(EndState::Winner(winner.clone()));
+                BackpropOutcome::Winner(winner)
+            }
+            EndState::Tie => {
+                self.nodes[node_idx].terminal_state = Some(EndState::Tie);
+                BackpropOutcome::Tie
+            }
+            EndState::Playing => {
+                let target_snake = self.nodes[node_idx].moved_snake.clone();
+                let current_snake = self.nodes[node_idx].current_snake.clone();
+                let value = self.evaluator.predict_value(
+                    &self.nodes[node_idx].board_state,
+                    &target_snake,
+                    &current_snake,
+                ) as f64;
+                BackpropOutcome::Value {
+                    snake_id: target_snake,
+                    value,
+                }
+            }
+        };
+        self.back_prop(node_idx, &outcome);
+    }
+
+    fn back_prop(&mut self, mut node_idx: usize, outcome: &BackpropOutcome) {
+        loop {
+            self.nodes[node_idx].apply_outcome(outcome);
+            match self.nodes[node_idx].parent {
+                Some(parent_idx) => node_idx = parent_idx,
+                None => break,
+            }
         }
     }
 
     fn expand_tree(&mut self) {
-        let promising_node = self.root.select_node();
-        promising_node.expand();
-        if !promising_node.children.is_empty() {
-            promising_node
+        let promising_idx = self.select_node();
+        self.expand_node(promising_idx, false);
+        if !self.nodes[promising_idx].children.is_empty() {
+            let parent_sims = self.nodes[promising_idx].sims();
+            let best_child = *self.nodes[promising_idx]
                 .children
-                .choose_mut(&mut rand::thread_rng())
-                .unwrap()
-                .play_out();
+                .iter()
+                .max_by(|&&a, &&b| {
+                    self.nodes[a]
+                        .utc_val(parent_sims, &self.snake_tracker)
+                        .total_cmp(
+                            &self.nodes[b]
+                                .utc_val(parent_sims, &self.snake_tracker),
+                        )
+                })
+                .unwrap();
+            self.play_out(best_child);
             return;
         }
-        promising_node.play_out();
+        self.play_out(promising_idx);
     }
 
     pub fn get_root_scores(&self) -> Vec<(Dir, i32)> {
-        let mut dirs = vec![];
-        for child in &self.root.children {
-            dirs.push((child.taken_dir, child.sims))
-        }
-        dirs
+        self.nodes[0]
+            .children
+            .iter()
+            .map(|&idx| (self.nodes[idx].taken_dir, self.nodes[idx].sims))
+            .collect()
     }
 
     pub fn get_best_move(&mut self) -> (i32, i32) {
@@ -148,25 +340,83 @@ impl Tree {
     }
 
     pub fn move_policy(&mut self, start: Instant) -> Vec<MovePolicy> {
-        let max_duration = Duration::from_millis(self.max_duration);
-        self.root.expand();
+        let max_duration = if self.max_duration > 0 {
+            Some(Duration::from_millis(self.max_duration))
+        } else {
+            None
+        };
+        let max_iters = if self.iterations > 0 {
+            Some(self.iterations)
+        } else {
+            None
+        };
+
+        self.expand_node(0, true);
+        let mut iters: i64 = 0;
         loop {
             self.expand_tree();
-            let elasped_time = start.elapsed();
-            if elasped_time >= max_duration {
+            iters += 1;
+            if let Some(limit) = max_iters {
+                if iters >= limit {
+                    break;
+                }
+            }
+            if let Some(dur) = max_duration {
+                if start.elapsed() >= dur {
+                    break;
+                }
+            }
+            // Safety fallback if neither bound was set.
+            if max_iters.is_none() && max_duration.is_none() {
                 break;
             }
         }
-        let t_sims = self.root.sims as f64;
-        let mut policy = vec![];
-        for node in &self.root.children {
-            policy.push(MovePolicy {
-                dir: node.taken_dir,
-                // Normalize all of the probabilities.
-                p: (node.sims() / t_sims),
-            });
+
+        let child_sim_sum: f64 = self.nodes[0]
+            .children
+            .iter()
+            .map(|&idx| self.nodes[idx].sims())
+            .sum();
+        let denom = if child_sim_sum > 0.0 {
+            child_sim_sum
+        } else {
+            1.0
+        };
+        self.nodes[0]
+            .children
+            .iter()
+            .map(|&idx| MovePolicy {
+                dir: self.nodes[idx].taken_dir,
+                p: self.nodes[idx].sims() / denom,
+            })
+            .collect()
+    }
+
+    fn select_move_from_policy(&self, policy: &[MovePolicy]) -> (i32, i32) {
+        if policy.is_empty() {
+            return (1, 0);
+        }
+        if self.temperature > 0.0 {
+            let weights: Vec<f64> = policy
+                .iter()
+                .map(|m| m.p.max(0.0).powf(1.0 / self.temperature))
+                .collect();
+            let total: f64 = weights.iter().sum();
+            if total > 0.0 {
+                let mut threshold = rand::thread_rng().gen_range(0.0..total);
+                for (m, w) in policy.iter().zip(weights.iter()) {
+                    threshold -= *w;
+                    if threshold <= 0.0 {
+                        return m.dir;
+                    }
+                }
+            }
         }
         policy
+            .iter()
+            .max_by(|x, y| x.p.total_cmp(&y.p))
+            .map(|m| m.dir)
+            .unwrap_or((1, 0))
     }
 
     pub fn move_with_policy_at_time(
@@ -174,32 +424,16 @@ impl Tree {
         start: Instant,
     ) -> ((i32, i32), Vec<MovePolicy>) {
         let policy = self.move_policy(start);
-        let best_move = policy
-            .clone()
-            .into_iter()
-            .max_by(|x, y| x.p.total_cmp(&y.p));
-
-        if best_move.is_none() {
-            return ((1, 0), policy);
-        }
-        let best_child = best_move.unwrap();
-        (best_child.dir, policy)
+        let best_dir = self.select_move_from_policy(&policy);
+        (best_dir, policy)
     }
 
     pub fn get_best_move_with_start_time(
         &mut self,
         start: Instant,
     ) -> (i32, i32) {
-        let best_child = self
-            .move_policy(start)
-            .into_iter()
-            .max_by(|x, y| x.p.total_cmp(&y.p));
-
-        if best_child.is_none() {
-            return (1, 0);
-        }
-        let best_child = best_child.unwrap();
-        best_child.dir
+        let policy = self.move_policy(start);
+        self.select_move_from_policy(&policy)
     }
 }
 

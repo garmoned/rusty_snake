@@ -1,13 +1,24 @@
 #[macro_use]
 extern crate rocket;
-use rocket::info;
 use rocket::fairing::AdHoc;
 use rocket::http::Status;
+use rocket::info;
 use rocket::serde::json::Json;
+use rocket::State;
 use serde_json::Value;
+use snake_lib::config::{Config, Engine, Evaluator as EvaluatorKind};
 use snake_lib::logic;
 use snake_lib::models::GameState;
+use snake_lib::montecarlo::evaulator::Evaluator;
+use snake_lib::montecarlo::nn_evaluator::NNEvaulator;
 use std::env;
+use std::path::Path;
+use std::sync::Arc;
+
+struct ServerState {
+    config: Config,
+    evaluator: Option<Arc<dyn Evaluator>>,
+}
 
 #[get("/")]
 fn handle_index() -> Json<Value> {
@@ -27,8 +38,16 @@ fn handle_start(start_req: Json<GameState>) -> Status {
 }
 
 #[post("/move", format = "json", data = "<move_req>")]
-fn handle_move(move_req: Json<GameState>) -> Json<Value> {
-    let response = logic::get_move(&move_req.board, &move_req.you);
+fn handle_move(
+    move_req: Json<GameState>,
+    state: &State<ServerState>,
+) -> Json<Value> {
+    let response = logic::get_move_with_state(
+        &move_req.board,
+        &move_req.you,
+        &state.config,
+        state.evaluator.clone(),
+    );
     Json(response)
 }
 
@@ -52,9 +71,26 @@ fn rocket() -> _ {
 
     env_logger::init();
 
+    let config = Config::load();
+    let evaluator: Option<Arc<dyn Evaluator>> = match &config.engine {
+        Engine::MonteCarlo(mc) if mc.evaulator == EvaluatorKind::NEURAL => {
+            let nn = NNEvaulator::new().expect("Failed to initialize NN");
+            let weight_path = env::var("MODEL_PATH")
+                .unwrap_or_else(|_| "./data/models/basic.safetensor".to_string());
+            if Path::new(&weight_path).exists() {
+                info!("Loading neural weights from {}", weight_path);
+                nn.load_weights(&weight_path)
+                    .expect("Failed to load neural weights");
+            }
+            Some(Arc::new(nn))
+        }
+        _ => None,
+    };
+
     info!("Starting Battlesnake Server...");
 
     rocket::build()
+        .manage(ServerState { config, evaluator })
         .attach(AdHoc::on_response("Server ID Middleware", |_, res| {
             Box::pin(async move {
                 res.set_raw_header("Server", "Rusty_Snake");

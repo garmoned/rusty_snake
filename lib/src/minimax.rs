@@ -24,7 +24,7 @@ impl NodeState {
     pub fn generate_score_array(&self) -> Vec<f32> {
         let board = &self.board_state;
         let end_state: EndState = board.get_endstate();
-        let mut scores = vec![];
+        let mut scores = Vec::with_capacity(board.snakes.len());
         for snake in board.snakes.iter() {
             scores.push(
                 self.calculate_raw_score_per_snake(
@@ -32,8 +32,13 @@ impl NodeState {
                 ),
             )
         }
+        // Terminal states already use signed +/-MAX_SCORE values; dividing by a
+        // negative total_score would invert winner/loser/tie signs.
+        if end_state.is_terminal() {
+            return scores;
+        }
         let mut total_score = scores.iter().fold(0.0, |acc, x| acc + x);
-        if total_score == 0.0 {
+        if total_score <= 0.0 {
             total_score = NodeState::MAX_SCORE
         }
         scores
@@ -78,13 +83,14 @@ pub struct Tree {
 }
 
 impl Tree {
-    pub const PARALLEL_DEPTH: usize = 6;
+    // Parallelize top-level branches without spawning excessive OS threads.
+    pub const PARALLEL_DEPTH: usize = 2;
     pub fn get_next_snake(&self, current_snake: &str) -> &str {
         let next_index = self.snake_map[current_snake] + 1;
         &self.snake_vec[next_index % self.snake_vec.len()]
     }
 
-    pub fn is_last_nake(&self, current_snake: &str) -> bool {
+    pub fn is_last_snake(&self, current_snake: &str) -> bool {
         let cur_index = self.snake_map[current_snake];
         cur_index + 1 == self.snake_vec.len()
     }
@@ -166,27 +172,22 @@ impl Tree {
         }
         let mut new_alphas = alphas.clone();
         let board_state = &node_state.board_state;
+        let valid_moves = board_state.get_valid_moves(&current_snake);
+        if valid_moves.is_empty() {
+            return (node_state.generate_score_array(), best_dir);
+        }
         let mut max_score = vec![];
 
         thread::scope(|s| {
-            let mut handles = vec![];
-            for dir in board_state.get_valid_moves(&current_snake) {
-                // Perform alpha pruning.
-                // If we found a move better than what is above us we can stop looking.
-                if !max_score.is_empty()
-                    && max_score[self.snake_map[&current_snake]]
-                        > alphas[self.snake_map[&current_snake]]
-                {
-                    break;
-                }
-
+            let mut handles = Vec::with_capacity(valid_moves.len());
+            for dir in valid_moves {
                 let mut board_copy = board_state.clone();
                 let action = Action {
                     snake_id: current_snake.to_owned(),
                     dir,
                 };
                 board_copy
-                    .execute_action(action, self.is_last_nake(&current_snake));
+                    .execute_action(action, self.is_last_snake(&current_snake));
 
                 let new_node = NodeState {
                     board_state: board_copy,
@@ -195,37 +196,29 @@ impl Tree {
                 let passed_alphas = new_alphas.clone();
                 let next_snake =
                     self.get_next_snake(&current_snake).to_string();
-                let handle = s.spawn(|| {
-                    if depth >= Tree::PARALLEL_DEPTH {
-                        return self.get_score_parallel(
+                let handle = s.spawn(move || {
+                    if depth + 1 < Tree::PARALLEL_DEPTH {
+                        self.get_score_parallel(
                             depth + 1,
                             new_node,
                             passed_alphas,
                             next_snake,
-                        );
+                        )
+                    } else {
+                        self.get_score(
+                            depth + 1,
+                            new_node,
+                            passed_alphas,
+                            next_snake,
+                        )
                     }
-
-                    self.get_score(
-                        depth + 1,
-                        new_node,
-                        passed_alphas,
-                        next_snake,
-                    )
                 });
 
                 handles.push((dir, handle));
             }
-            loop {
-                let num_left =
-                    handles.iter().filter(|th| !th.1.is_finished()).count();
-                if num_left == 0 {
-                    break;
-                }
-            }
 
-            for handle in handles {
-                let dir = handle.0;
-                match handle.1.join() {
+            for (dir, handle) in handles {
+                match handle.join() {
                     Ok((new_score, _)) => {
                         if max_score.is_empty()
                             || new_score[self.snake_map[&current_snake]]
@@ -283,9 +276,13 @@ impl Tree {
 
         let mut new_alphas = alphas.clone();
         let board_state = &node_state.board_state;
+        let valid_moves = board_state.get_valid_moves(&current_snake);
+        if valid_moves.is_empty() {
+            return (node_state.generate_score_array(), best_dir);
+        }
         let mut max_score = vec![];
 
-        for dir in board_state.get_valid_moves(&current_snake) {
+        for dir in valid_moves {
             // Perform alpha pruning.
             // If we found a move better than what is above us we can stop looking.
             if !max_score.is_empty()
@@ -301,7 +298,7 @@ impl Tree {
                 dir,
             };
             board_copy
-                .execute_action(action, self.is_last_nake(&current_snake));
+                .execute_action(action, self.is_last_snake(&current_snake));
 
             let new_node = NodeState {
                 board_state: board_copy,
@@ -425,5 +422,34 @@ mod test {
         );
         let best_move = dir_to_string(tree.get_best_move());
         assert_ne!(best_move, "left")
+    }
+
+    #[test]
+    fn test_terminal_scores_preserve_signs() {
+        // Tie board: all snakes eliminated -> all scores must stay negative (-MAX_SCORE).
+        let mut tie_board = get_board().board;
+        for s in &mut tie_board.snakes {
+            s.eliminated_cause = Some("DED".to_string());
+        }
+        let tie_node = NodeState {
+            board_state: tie_board,
+        };
+        let tie_scores = tie_node.generate_score_array();
+        assert!(tie_scores.iter().all(|&s| s < 0.0));
+
+        // 3-snake board with 1 winner -> winner must be positive, both losers negative.
+        let mut three_board = get_board().board;
+        let mut third = three_board.snakes[1].clone();
+        third.id = "third_snake".to_string();
+        third.eliminated_cause = Some("DED".to_string());
+        three_board.snakes[1].eliminated_cause = Some("DED".to_string());
+        three_board.snakes.push(third);
+        let win_node = NodeState {
+            board_state: three_board,
+        };
+        let win_scores = win_node.generate_score_array();
+        assert!(win_scores[0] > 0.0);
+        assert!(win_scores[1] < 0.0);
+        assert!(win_scores[2] < 0.0);
     }
 }

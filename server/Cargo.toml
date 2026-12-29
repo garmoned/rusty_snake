@@ -9,6 +9,12 @@ description = """
 A simple Battlesnake written in Rust
 """
 
+[features]
+default = []
+cuda = ["snake_lib/cuda"]
+metal = ["snake_lib/metal"]
+accelerate = ["snake_lib/accelerate"]
+
 [dependencies]
 snake_lib = { path = "../lib" }
 rocket = { version = "0.5.1", features = ["json"] }

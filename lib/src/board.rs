@@ -16,7 +16,7 @@ const GENERIC_ELIMINATION: &str = "DED";
 const SELF_ELIMINATE: &str = "eliminated itself";
 const SNAKE_MAX_HEALTH: u32 = 100;
 
-#[derive(Eq, PartialEq, Debug)]
+#[derive(Eq, PartialEq, Debug, Clone)]
 pub enum EndState {
     Winner(String),
     Playing,
@@ -34,30 +34,31 @@ impl EndState {
 }
 
 impl Board {
-    pub fn execute_random_move(&mut self, snake_id: &str) {
+    pub fn execute_random_move(&mut self, snake_id: &str) -> bool {
         let valid_moves = self.get_valid_moves(snake_id);
-        let dir = valid_moves.choose(&mut rand::thread_rng()).unwrap();
-        self.execute_dir(snake_id, *dir);
+        match valid_moves.choose(&mut rand::thread_rng()) {
+            Some(&dir) => {
+                self.execute_dir(snake_id, dir);
+                true
+            }
+            None => false,
+        }
     }
 
     // Add food randomly.
     pub fn add_food(&mut self) {
-        // Find all empty spaces on the board.
+        // Find all empty spaces on the board (no live snake body and no existing food).
         let mut empty_spaces = vec![];
         for x in 0..self.width {
             for y in 0..self.height {
-                if !self.intersect_any_snake_body(
-                    &Coord {
-                        x: x as i32,
-                        y: y as i32,
-                    },
-                    "",
-                    0,
-                ) {
-                    empty_spaces.push(Coord {
-                        x: x as i32,
-                        y: y as i32,
-                    });
+                let coord = Coord {
+                    x: x as i32,
+                    y: y as i32,
+                };
+                if !self.food.contains(&coord)
+                    && !self.intersect_any_snake_body(&coord, "", 0)
+                {
+                    empty_spaces.push(coord);
                 }
             }
         }
@@ -70,21 +71,52 @@ impl Board {
         self.food.push(random_space.clone());
     }
 
+    pub fn has_valid_moves(&self, snake_id: &str) -> bool {
+        let snake = self.get_snake(snake_id);
+
+        if snake.is_eliminated() {
+            return false;
+        }
+
+        let head = &snake.head;
+        let width = self.width();
+        let height = self.height();
+        for dir in utils::DIRECTIONS {
+            let coord = Coord {
+                x: head.x + dir.1,
+                y: head.y + dir.0,
+            };
+            if coord.in_bounds(width, height)
+                && !self.intersect_any_snake_body(
+                    &coord,
+                    snake_id,
+                    snake.body.len(),
+                )
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn get_valid_moves(&self, snake_id: &str) -> Vec<(i32, i32)> {
-        let mut dirs = vec![];
+        let mut dirs = Vec::with_capacity(4);
         let snake = self.get_snake(snake_id);
 
         // A dead snake will stay where it is.
         if snake.is_eliminated() {
-            return vec![];
+            return dirs;
         }
 
         let head = &snake.head;
+        let width = self.width();
+        let height = self.height();
         for dir in utils::DIRECTIONS {
-            let mut coord = Coord::default();
-            coord.x = head.x + dir.1;
-            coord.y = head.y + dir.0;
-            if !coord.in_bounds(self.width(), self.height()) {
+            let coord = Coord {
+                x: head.x + dir.1,
+                y: head.y + dir.0,
+            };
+            if !coord.in_bounds(width, height) {
                 continue;
             }
             if self.intersect_any_snake_body(&coord, snake_id, snake.body.len())
@@ -103,16 +135,26 @@ impl Board {
         len: usize,
     ) -> bool {
         for other_snake in &self.snakes {
+            if other_snake.is_eliminated() {
+                continue;
+            }
+            let body_len = other_snake.body.len();
+            let tail_is_stacked = body_len >= 2
+                && other_snake.body[body_len - 1]
+                    .intersect(&other_snake.body[body_len - 2]);
             for (index, bod) in other_snake.body.iter().enumerate() {
-                // It is valid to move into your own tail.
+                // It is valid to move into your own tail unless the tail is stacked (just ate).
                 if snake_id == other_snake.id
-                    && index == other_snake.body.len() - 1
+                    && index == body_len - 1
+                    && !tail_is_stacked
                 {
                     continue;
                 }
-                // It is valid to move into snakes with lower length than you.
-                // Also avoids ties entirely.
-                if index == 0 && other_snake.body.len() <= len {
+                // It is valid to move into snakes with lower or equal length than you.
+                if index == 0
+                    && other_snake.id != snake_id
+                    && body_len <= len
+                {
                     continue;
                 }
                 // Moving into anything else is invalid.
@@ -169,7 +211,9 @@ impl Board {
         }
 
         for food in &self.food {
-            grid[food.y as usize][food.x as usize] = "O";
+            if food.in_bounds(self.width(), self.height()) {
+                grid[food.y as usize][food.x as usize] = "O";
+            }
         }
 
         for row in grid.iter().rev() {
@@ -201,7 +245,14 @@ impl Board {
     }
 
     pub fn is_last_snake(&self, snake_id: &str) -> bool {
-        self.snakes.last().unwrap().id == snake_id
+        self.snakes
+            .iter()
+            .rev()
+            .find(|s| !s.is_eliminated())
+            .map(|s| s.id == snake_id)
+            .unwrap_or_else(|| {
+                self.snakes.last().map(|s| s.id == snake_id).unwrap_or(false)
+            })
     }
 
     pub fn execute(
@@ -219,7 +270,7 @@ impl Board {
         }
 
         self.move_snake(snake_id, dir);
-        self.eliminate_snakes();
+        self.eliminate_snake(snake_id);
 
         // If it is not the last snake only do the moving.
         if !last_snake {
@@ -227,9 +278,9 @@ impl Board {
         }
 
         self.reduce_snake_health();
+        self.eliminate_via_collisions();
         self.feed_snakes();
         self.eliminate_snakes();
-        self.eliminate_via_collisions();
 
         self.get_endstate()
     }
@@ -257,7 +308,29 @@ impl Board {
         self.food = new_food
     }
 
+    fn eliminate_snake(&mut self, snake_id: &str) {
+        let height: i32 = self.height.try_into().unwrap();
+        let width: i32 = self.width.try_into().unwrap();
+        for snake in &mut self.snakes {
+            if snake.id != snake_id || snake.is_eliminated() {
+                continue;
+            }
+            if snake.body.is_empty() {
+                panic!("Zero length snake")
+            }
+            if snake.out_of_health() {
+                snake.eliminate();
+            } else if snake.snake_is_out_of_bounds(height, width) {
+                snake.eliminate();
+            } else if snake.self_collision() {
+                snake.self_eliminate();
+            }
+        }
+    }
+
     fn eliminate_snakes(&mut self) {
+        let height: i32 = self.height.try_into().unwrap();
+        let width: i32 = self.width.try_into().unwrap();
         for snake in &mut self.snakes {
             if snake.is_eliminated() {
                 continue;
@@ -270,10 +343,7 @@ impl Board {
                 snake.eliminate();
                 continue;
             }
-            if snake.snake_is_out_of_bounds(
-                self.height.try_into().unwrap(),
-                self.width.try_into().unwrap(),
-            ) {
+            if snake.snake_is_out_of_bounds(height, width) {
                 snake.eliminate();
                 continue;
             }
@@ -287,6 +357,10 @@ impl Board {
     fn eliminate_via_collisions(&mut self) {
         let mut is_eliminated = HashMap::<String, bool>::new();
         for snake in &self.snakes {
+            if snake.is_eliminated() {
+                is_eliminated.insert(snake.id.to_string(), false);
+                continue;
+            }
             is_eliminated.insert(
                 snake.id.to_string(),
                 snake.collides_with(&self.snakes),
@@ -302,7 +376,9 @@ impl Board {
 
     fn reduce_snake_health(&mut self) {
         for snake in &mut self.snakes {
-            snake.reduce_health()
+            if !snake.is_eliminated() {
+                snake.reduce_health()
+            }
         }
     }
 
@@ -331,21 +407,19 @@ impl Board {
     }
 
     pub fn is_terminal(&self) -> bool {
-        match self.get_endstate() {
-            EndState::Winner(_) => true,
-            EndState::Playing => false,
-            EndState::Tie => true,
-        }
+        self.get_endstate().is_terminal()
     }
 
     pub fn get_endstate(&self) -> EndState {
         let mut snakes_remaining = 0;
         let mut alive_snake_id = "".to_string();
         for snake in &self.snakes {
-            if !self.get_valid_moves(&snake.id).is_empty() {
+            if self.has_valid_moves(&snake.id) {
                 snakes_remaining += 1;
                 alive_snake_id = snake.id.clone();
-                continue;
+                if snakes_remaining > 1 {
+                    return EndState::Playing;
+                }
             }
         }
 
@@ -353,11 +427,7 @@ impl Board {
             return EndState::Winner(alive_snake_id);
         }
 
-        if snakes_remaining == 0 {
-            return EndState::Tie;
-        }
-
-        EndState::Playing
+        EndState::Tie
     }
 
     pub fn get_snake(&self, snake_id: &str) -> &Battlesnake {
@@ -377,7 +447,8 @@ impl Battlesnake {
 
     fn feed_snake(&mut self) {
         self.health = SNAKE_MAX_HEALTH;
-        self.body.push(self.body.last().unwrap().clone())
+        self.body.push(self.body.last().unwrap().clone());
+        self.length = self.body.len() as u32;
     }
 
     fn reduce_health(&mut self) {
@@ -415,8 +486,9 @@ impl Battlesnake {
     }
 
     fn dies_head_to_head(&self, other_snake: &Battlesnake) -> bool {
-        self.head.intersect(&other_snake.head)
-            && other_snake.body.len() > self.body.len()
+        self.id != other_snake.id
+            && self.head.intersect(&other_snake.head)
+            && other_snake.body.len() >= self.body.len()
     }
 
     fn head_collide_body(head: &Coord, body: &Vec<Coord>) -> bool {
@@ -440,7 +512,7 @@ impl Battlesnake {
         self.health == 0
     }
 
-    fn is_eliminated(&self) -> bool {
+    pub fn is_eliminated(&self) -> bool {
         self.eliminated_cause.is_some()
     }
 }
@@ -449,10 +521,12 @@ impl Battlesnake {
 mod test {
     use crate::{
         board::EndState,
+        models::Coord,
         test_utils::scenarios::{
             game_over_board, get_board, get_scenario, AVOID_DEATH_GET_FOOD,
             GET_THE_FOOD,
         },
+        utils,
     };
 
     #[test]
@@ -482,8 +556,7 @@ mod test {
         let mut board = get_board().board;
         board.execute("long_snake", (1, 0), false);
         let winner = board.get_endstate();
-        let _short_name = "short_snake".to_string();
-        matches!(winner, EndState::Winner(_short_name));
+        assert_eq!(winner, EndState::Winner("short_snake".to_string()));
     }
 
     #[test]
@@ -504,6 +577,59 @@ mod test {
     }
 
     #[test]
+    fn test_equal_length_head_to_head_ties() {
+        let mut board = get_board().board;
+        // Position both equal-length (3) snakes facing a shared tile (5, 5).
+        board.snakes[0].body = vec![
+            Coord { x: 4, y: 5 },
+            Coord { x: 3, y: 5 },
+            Coord { x: 2, y: 5 },
+        ];
+        board.snakes[0].head = Coord { x: 4, y: 5 };
+        board.snakes[1].body = vec![
+            Coord { x: 6, y: 5 },
+            Coord { x: 7, y: 5 },
+            Coord { x: 8, y: 5 },
+        ];
+        board.snakes[1].head = Coord { x: 6, y: 5 };
+
+        let id0 = board.snakes[0].id.clone();
+        let id1 = board.snakes[1].id.clone();
+        board.execute(&id0, utils::RIGHT, false);
+        let end = board.execute(&id1, utils::LEFT, true);
+        assert_eq!(end, EndState::Tie);
+        assert!(board.snakes[0].is_eliminated());
+        assert!(board.snakes[1].is_eliminated());
+    }
+
+    #[test]
+    fn test_eliminated_snake_does_not_block_moves() {
+        let mut board = get_board().board;
+        board.snakes[1].eliminated_cause = Some("DED".to_string());
+        let occupied = board.snakes[1].body[1].clone();
+        assert!(!board.intersect_any_snake_body(&occupied, "long_snake", 3));
+    }
+
+    #[test]
+    fn test_add_food_does_not_duplicate() {
+        let mut board = get_board().board;
+        board.width = 2;
+        board.height = 2;
+        board.snakes.clear();
+        board.food = vec![
+            Coord { x: 0, y: 0 },
+            Coord { x: 0, y: 1 },
+            Coord { x: 1, y: 0 },
+        ];
+        board.add_food();
+        assert_eq!(board.food.len(), 4);
+        assert!(board.food.contains(&Coord { x: 1, y: 1 }));
+        // Board is now full of food; adding again must not duplicate.
+        board.add_food();
+        assert_eq!(board.food.len(), 4);
+    }
+
+    #[test]
     fn board_deep_clones() {
         let mut board = get_board().board;
         let board_2 = board.clone();
@@ -521,5 +647,6 @@ mod test {
         game.board.execute(&id1, (-1, 0), false);
         game.board.execute(&id2, (0, -1), true);
         assert_eq!(game.board.snakes.get(0).unwrap().body.len(), 5);
+        assert_eq!(game.board.snakes.get(0).unwrap().length, 5);
     }
 }

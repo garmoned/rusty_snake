@@ -1,4 +1,7 @@
-use core::f32;
+use std::sync::mpsc::{self, Receiver, Sender, SyncSender};
+use std::sync::{Mutex, RwLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use candle_core::error;
 use candle_core::DType;
@@ -25,22 +28,129 @@ use crate::montecarlo::evaulator::Evaluator;
 use crate::montecarlo::evaulator::MovePolicy;
 use crate::utils;
 
-// This includes the 11x11 board plus the 2 extra rows and columns for the walls.
-const BOARD_SIZE: usize = 14;
+// 11x11 board (coords 0..=10) plus 1-cell walls on each side (-1 and 11) => 13x13.
+pub const BOARD_SIZE: usize = 13;
+const NUM_CHANNELS: usize = 6;
+const PLANE_SIZE: usize = BOARD_SIZE * BOARD_SIZE;
+// After two 3x3 valid convolutions: 13 -> 11 -> 9, with 64 output channels.
+const CONV_OUT_DIM: usize = 64 * (BOARD_SIZE - 4) * (BOARD_SIZE - 4);
+const SCALAR_DIM: usize = 4;
 
-trait ModelUnit {
-    fn forward(
-        &self,
-        x: &Tensor,
-        scalar: Tensor,
-        common_model: &CommonModel,
-    ) -> Result<Tensor, candle_core::error::Error>;
-    fn label_batch(&self, logs: &[MoveLog]) -> Tensor;
-    fn loss_fn(
-        &self,
-        inference: &Tensor,
-        targets: &Tensor,
-    ) -> Result<Tensor, candle_core::error::Error>;
+fn shift_coord(coord: &Coord) -> Option<(usize, usize)> {
+    let x = coord.x + 1;
+    let y = coord.y + 1;
+    if x >= 0 && y >= 0 && (x as usize) < BOARD_SIZE && (y as usize) < BOARD_SIZE
+    {
+        Some((x as usize, y as usize))
+    } else {
+        None
+    }
+}
+
+/// Encodes a single board from `perspective_snake_id`'s point of view directly into
+/// pre-allocated grid (`[6, 13, 13]`) and scalar (`[4]`) slices.
+fn encode_board_into(
+    board: &Board,
+    perspective_snake_id: Option<&str>,
+    grid_out: &mut [f32],
+    scalars_out: &mut [f32],
+) {
+    debug_assert_eq!(grid_out.len(), NUM_CHANNELS * PLANE_SIZE);
+    debug_assert_eq!(scalars_out.len(), SCALAR_DIM);
+
+    // Resolve the perspective snake (defaults to snakes[0] if unspecified or not found).
+    let my_idx = perspective_snake_id
+        .and_then(|id| board.snakes.iter().position(|s| s.id == id))
+        .unwrap_or(0);
+
+    let mut my_len = 0.0_f32;
+    let mut my_health = 0.0_f32;
+    let mut enemy_len = 0.0_f32;
+    let mut enemy_health = 0.0_f32;
+
+    for (idx, snake) in board.snakes.iter().enumerate() {
+        if snake.is_eliminated() {
+            continue;
+        }
+        let is_me = idx == my_idx;
+        let body_ch = if is_me { 0 } else { 2 };
+        let head_ch = if is_me { 1 } else { 3 };
+
+        for coord in &snake.body {
+            if let Some((gx, gy)) = shift_coord(coord) {
+                grid_out[body_ch * PLANE_SIZE + gy * BOARD_SIZE + gx] = 1.0;
+            }
+        }
+        if let Some((gx, gy)) = shift_coord(&snake.head) {
+            grid_out[head_ch * PLANE_SIZE + gy * BOARD_SIZE + gx] = 1.0;
+        }
+
+        let norm_len = snake.body.len() as f32 / (11.0 * 11.0);
+        let norm_health = (snake.health as f32) / 100.0;
+        if is_me {
+            my_len = norm_len;
+            my_health = norm_health;
+        } else if norm_len > enemy_len
+            || (norm_len == enemy_len && norm_health > enemy_health)
+        {
+            enemy_len = norm_len;
+            enemy_health = norm_health;
+        }
+    }
+
+    // Channel 4: food.
+    for food in &board.food {
+        if let Some((gx, gy)) = shift_coord(food) {
+            grid_out[4 * PLANE_SIZE + gy * BOARD_SIZE + gx] = 1.0;
+        }
+    }
+
+    // Channel 5: walls immediately surrounding the board (for 11x11: x/y == -1 or 11 -> 0 or 12).
+    let max_x = ((board.width as usize) + 1).min(BOARD_SIZE - 1);
+    let max_y = ((board.height as usize) + 1).min(BOARD_SIZE - 1);
+    let wall_offset = 5 * PLANE_SIZE;
+    for x in 0..=max_x {
+        grid_out[wall_offset + x] = 1.0;
+        grid_out[wall_offset + max_y * BOARD_SIZE + x] = 1.0;
+    }
+    for y in 0..=max_y {
+        grid_out[wall_offset + y * BOARD_SIZE] = 1.0;
+        grid_out[wall_offset + y * BOARD_SIZE + max_x] = 1.0;
+    }
+
+    scalars_out[0] = my_len;
+    scalars_out[1] = my_health;
+    scalars_out[2] = enemy_len;
+    scalars_out[3] = enemy_health;
+}
+
+fn encode_batch(
+    items: &[(&Board, Option<&str>)],
+    device: &Device,
+) -> Result<(Tensor, Tensor), error::Error> {
+    let batch = items.len();
+    let sample_grid_len = NUM_CHANNELS * PLANE_SIZE;
+    let mut grid = vec![0.0_f32; batch * sample_grid_len];
+    let mut scalars = vec![0.0_f32; batch * SCALAR_DIM];
+
+    for (i, &(board, perspective)) in items.iter().enumerate() {
+        let g_start = i * sample_grid_len;
+        let s_start = i * SCALAR_DIM;
+        encode_board_into(
+            board,
+            perspective,
+            &mut grid[g_start..g_start + sample_grid_len],
+            &mut scalars[s_start..s_start + SCALAR_DIM],
+        );
+    }
+
+    let grid_tensor = Tensor::from_vec(
+        grid,
+        (batch, NUM_CHANNELS, BOARD_SIZE, BOARD_SIZE),
+        device,
+    )?;
+    let scalar_tensor = Tensor::from_vec(scalars, (batch, SCALAR_DIM), device)?;
+    Ok((grid_tensor, scalar_tensor))
 }
 
 pub struct CommonModel {
@@ -59,34 +169,45 @@ pub struct CommonModel {
     pub device: Device,
 }
 
+fn select_device() -> Device {
+    #[cfg(feature = "cuda")]
+    match Device::new_cuda(0) {
+        Ok(device) => return device,
+        Err(err) => log::warn!("CUDA unavailable, falling back: {}", err),
+    }
+
+    #[cfg(feature = "metal")]
+    match Device::new_metal(0) {
+        Ok(device) => return device,
+        Err(err) => log::warn!("Metal unavailable, falling back: {}", err),
+    }
+
+    Device::Cpu
+}
+
 impl CommonModel {
     pub fn new() -> Result<Self, candle_core::error::Error> {
         let var_map = VarMap::new();
-        let device = Device::new_cuda(0)?;
-        // Input matrix size = |batch|x5x11x11.
+        let device = select_device();
+        // Input matrix size = |batch| x 6 x 13 x 13.
         let vb = VarBuilder::from_varmap(&var_map, DType::F32, &device);
 
         let cv1 =
-            conv2d_no_bias(6, 256, 3, Conv2dConfig::default(), vb.pp("cv1"))?;
+            conv2d_no_bias(NUM_CHANNELS, 256, 3, Conv2dConfig::default(), vb.pp("cv1"))?;
         let cv2 =
             conv2d_no_bias(256, 64, 3, Conv2dConfig::default(), vb.pp("cv2"))?;
 
-        let ln_norm = candle_nn::layer_norm(6400, 1e-5, vb.pp("ln_norm"))?;
+        let ln_norm =
+            candle_nn::layer_norm(CONV_OUT_DIM, 1e-5, vb.pp("ln_norm"))?;
 
-        // Output matrix size 6400 = |batch|x64x(14-4)x(14-4) + 4 input scalar dimension.
-        let ln1 = linear(6404, 200, vb.pp("ln1"))?;
+        // Output matrix size 5184 = |batch|x64x(13-4)x(13-4) + 4 input scalar dimension.
+        let ln1 = linear(CONV_OUT_DIM + SCALAR_DIM, 200, vb.pp("ln1"))?;
 
-        // The out dimensions correspond to -
-        //
-        // The policy - The 4 priors of each direction [UP, DOWN, LEFT, RIGHT]
-        //
+        // The policy head - the 4 logits of each direction [UP, DOWN, LEFT, RIGHT].
         let pn = linear(200, 4, vb.pp("pn"))?;
 
-        // The value output head
-        //
-        // Outputs a single value predicting the chance that the snake idx = 0
-        // will win.
-        //
+        // The value output head - predicts the expected outcome in [-1, 1] for the
+        // perspective snake (encoded in channels 0 and 1).
         let vn = linear(200, 1, vb.pp("vn"))?;
         Ok(Self {
             cv1,
@@ -122,7 +243,7 @@ impl CommonModel {
         &self,
         x: &Tensor,
         // In the form Batch X Scalars.
-        scalars: Tensor,
+        scalars: &Tensor,
     ) -> Result<Tensor, candle_core::error::Error> {
         let x = self.cv1.forward(x)?;
         let x = x.relu()?;
@@ -132,19 +253,31 @@ impl CommonModel {
         let x = x.relu()?;
         let x = self.ln_norm.forward(&x)?;
 
-        // X should now be in the shape of BATCH * 6400 + 4 to include
-        // the secondary scalar input.
-        let x = candle_core::Tensor::cat(&[x, scalars], 1)?;
+        // Concatenate spatial features with scalar inputs.
+        let x = candle_core::Tensor::cat(&[x, scalars.clone()], 1)?;
         let x = self.ln1.forward(&x)?.relu()?;
         Ok(x)
+    }
+
+    fn forward_both(
+        &self,
+        x: &Tensor,
+        scalars: &Tensor,
+    ) -> Result<(Tensor, Tensor), candle_core::error::Error> {
+        let trunk = self.common_forward(x, scalars)?;
+        let policy_logits = self.pn.forward(&trunk)?;
+        let value = self.vn.forward(&trunk)?.tanh()?;
+        Ok((policy_logits, value))
     }
 
     fn train(
         &self,
         data: &mut [MoveLog],
-        units: Vec<&dyn ModelUnit>,
         optimiser: &mut AdamW,
     ) -> Result<(), candle_core::error::Error> {
+        if data.is_empty() {
+            return Ok(());
+        }
         println!("Training on batch size {} ", data.len());
         let chunk_size = 256;
         println!("Training on breaking batch into chunks of {} ", chunk_size);
@@ -152,85 +285,53 @@ impl CommonModel {
         data.shuffle(&mut thread_rng());
 
         for batch in data.chunks(chunk_size) {
-            let boards = batch.iter().map(|l| &l.board).collect();
-            let batch_tensor =
-                NNEvaulator::generate_input_tensor_batch(&boards);
-            let batch_tensor = batch_tensor.to_device(&self.device)?;
+            // Canonicalize every sample from `log.player`'s perspective so channel 0/1
+            // always correspond to the player whose policy and outcome are being trained.
+            let items: Vec<(&Board, Option<&str>)> = batch
+                .iter()
+                .map(|l| (&l.board, Some(l.player.as_str())))
+                .collect();
+            let (batch_tensor, batch_scalar) =
+                encode_batch(&items, &self.device)?;
 
-            let mut loss: Option<Tensor> = None;
+            // Build policy and value targets directly into contiguous buffers.
+            let mut policy_targets = vec![0.0_f32; batch.len() * 4];
+            let mut value_targets = vec![0.0_f32; batch.len()];
+            for (i, log) in batch.iter().enumerate() {
+                let p_off = i * 4;
+                policy_targets[p_off + utils::UP_IDX] =
+                    log.policy_prior(Dir::UP) as f32;
+                policy_targets[p_off + utils::DOWN_IDX] =
+                    log.policy_prior(Dir::DOWN) as f32;
+                policy_targets[p_off + utils::LEFT_IDX] =
+                    log.policy_prior(Dir::LEFT) as f32;
+                policy_targets[p_off + utils::RIGHT_IDX] =
+                    log.policy_prior(Dir::RIGHT) as f32;
 
-            for unit in units.as_slice() {
-                let batch_scalar =
-                    NNEvaulator::generate_input_scalar_batch(&boards)
-                        .to_device(&self.device)?;
-
-                let inference =
-                    unit.forward(&batch_tensor, batch_scalar, self)?;
-                let targets = unit.label_batch(batch);
-                let local_loss = unit.loss_fn(&inference, &targets)?;
-                match loss {
-                    Some(g_loss) => loss = Some(g_loss.add(&local_loss)?),
-                    None => loss = Some(local_loss),
-                }
+                value_targets[i] = match &log.winner {
+                    Some(winner) if *winner == log.player => 1.0,
+                    Some(_) => -1.0,
+                    None => 0.0,
+                };
             }
 
-            match loss {
-                Some(g_loss) => {
-                    optimiser.backward_step(&g_loss)?;
-                    println!("Caltulated loss: {:?}", g_loss.to_vec0::<f32>())
-                }
-                None => panic!("No loss calculated"),
-            }
+            let policy_targets =
+                Tensor::from_vec(policy_targets, (batch.len(), 4), &self.device)?;
+            let value_targets =
+                Tensor::from_vec(value_targets, (batch.len(), 1), &self.device)?;
+
+            // Compute shared trunk ONCE and branch to both policy and value heads.
+            let (policy_logits, value_pred) =
+                self.forward_both(&batch_tensor, &batch_scalar)?;
+            let policy_loss =
+                soft_cross_entropy(&policy_logits, &policy_targets)?;
+            let value_loss = candle_nn::loss::mse(&value_pred, &value_targets)?;
+            let total_loss = policy_loss.add(&value_loss)?;
+
+            optimiser.backward_step(&total_loss)?;
+            println!("Calculated loss: {:?}", total_loss.to_vec0::<f32>());
         }
         Ok(())
-    }
-}
-
-pub struct PolicyUnit {
-    device: Device,
-}
-
-impl PolicyUnit {
-    pub fn new(device: Device) -> Self {
-        Self { device }
-    }
-
-    fn label_fn(&self, log: &MoveLog) -> Tensor {
-        let mut vec: Vec<f32> = vec![0.0; 4];
-        vec[utils::UP_IDX] = log.policy_prior(Dir::UP) as f32;
-        vec[utils::DOWN_IDX] = log.policy_prior(Dir::DOWN) as f32;
-        vec[utils::LEFT_IDX] = log.policy_prior(Dir::LEFT) as f32;
-        vec[utils::RIGHT_IDX] = log.policy_prior(Dir::RIGHT) as f32;
-        Tensor::from_vec(vec, 4, &self.device).unwrap()
-    }
-}
-
-pub struct ValueUnit {
-    device: Device,
-}
-
-impl ValueUnit {
-    fn label_fn(&self, log: &MoveLog) -> Tensor {
-        let mut vec: Vec<f32> = vec![0.0; 1];
-        match log.get_winner_index() {
-            Some(idx) => {
-                // If the winner is the first snake, set the value to 1.0.
-                if idx == 0 {
-                    vec[0] = 1.0;
-                } else {
-                    // If the winner is not the first snake, set the value to -1.0.
-                    vec[0] = -1.0;
-                }
-            }
-            None => {
-                // Ties are set to 0.0.
-                vec[0] = 0.0;
-            }
-        }
-        Tensor::from_vec(vec, 1, &self.device).unwrap()
-    }
-    pub fn new(device: Device) -> Self {
-        Self { device }
     }
 }
 
@@ -242,106 +343,24 @@ pub fn soft_cross_entropy(
     logits: &Tensor,
     targets: &Tensor,
 ) -> Result<Tensor, candle_core::error::Error> {
-    // 1. Convert raw logits to Log-Probabilities
-    // This is more numerically stable than doing softmax -> log
     let log_probs = candle_nn::ops::log_softmax(logits, 1)?;
-
-    // 2. Calculate: target * log_probs
-    // We do element-wise multiplication.
     let weighted_log_probs = targets.mul(&log_probs)?;
-
-    // 3. Sum across the action dimension (dim 1)
-    // This gives us the negative log-likelihood for each sample in the batch.
     let sum_across_actions = weighted_log_probs.sum(1)?;
-
-    // 4. Negate (because loss must be positive)
     let neg_log_likelihood = sum_across_actions.neg()?;
-
-    // 5. Average across the batch dimension (dim 0) to get a scalar loss
     let mean_loss = neg_log_likelihood.mean(0)?;
-
     Ok(mean_loss)
-}
-
-impl ModelUnit for PolicyUnit {
-    fn forward(
-        &self,
-        x: &Tensor,
-        scalars: Tensor,
-        common_model: &CommonModel,
-    ) -> Result<Tensor, candle_core::error::Error> {
-        let x = common_model.common_forward(x, scalars)?;
-        let x = common_model.pn.forward(&x)?;
-
-        // Return raw logits (no softmax).
-        Ok(x)
-    }
-
-    fn label_batch(&self, logs: &[MoveLog]) -> Tensor {
-        let mut tensors = vec![];
-        for log in logs {
-            tensors.push(self.label_fn(log));
-        }
-        Tensor::stack(&tensors, 0).unwrap()
-    }
-
-    fn loss_fn(
-        &self,
-        inference: &Tensor,
-        targets: &Tensor,
-    ) -> Result<Tensor, candle_core::error::Error> {
-        // Use soft cross entropy loss for policy.
-        let loss = soft_cross_entropy(inference, targets)?;
-        Ok(loss)
-    }
-}
-
-impl ModelUnit for ValueUnit {
-    fn forward(
-        &self,
-        x: &Tensor,
-        scalars: Tensor,
-        common_model: &CommonModel,
-    ) -> Result<Tensor, candle_core::error::Error> {
-        let x = common_model.common_forward(x, scalars)?;
-        let x = common_model.vn.forward(&x)?;
-        // Apply tanh so that the value will fall between [-1,1]
-        let x = x.tanh()?;
-        Ok(x)
-    }
-
-    fn label_batch(&self, logs: &[MoveLog]) -> Tensor {
-        let mut tensors = vec![];
-        for log in logs {
-            tensors.push(self.label_fn(log));
-        }
-        Tensor::stack(&tensors, 0).unwrap()
-    }
-    fn loss_fn(
-        &self,
-        inference: &Tensor,
-        targets: &Tensor,
-    ) -> Result<Tensor, candle_core::error::Error> {
-        candle_nn::loss::mse(inference, targets)
-    }
 }
 
 pub struct MultiOutputModel {
     common: CommonModel,
-    policy_unit: PolicyUnit,
-    value_unit: ValueUnit,
 }
+
 impl MultiOutputModel {
     pub fn new() -> Result<Self, error::Error> {
         let common = CommonModel::new()?;
-        let policy_unit = PolicyUnit::new(common.device.clone());
-        let value_unit = ValueUnit::new(common.device.clone());
-        Ok(Self {
-            common,
-            policy_unit,
-            value_unit,
-        })
+        Ok(Self { common })
     }
+
     pub fn load_weights(
         &mut self,
         path: &str,
@@ -359,17 +378,27 @@ impl MultiOutputModel {
     pub fn policy_forward(
         &self,
         x: &Tensor,
-        scalars: Tensor,
+        scalars: &Tensor,
     ) -> Result<Tensor, candle_core::error::Error> {
-        self.policy_unit.forward(x, scalars, &self.common)
+        let trunk = self.common.common_forward(x, scalars)?;
+        self.common.pn.forward(&trunk)
     }
 
     pub fn value_forward(
         &self,
         x: &Tensor,
-        scalars: Tensor,
+        scalars: &Tensor,
     ) -> Result<Tensor, candle_core::error::Error> {
-        self.value_unit.forward(x, scalars, &self.common)
+        let trunk = self.common.common_forward(x, scalars)?;
+        self.common.vn.forward(&trunk)?.tanh()
+    }
+
+    pub fn forward_both(
+        &self,
+        x: &Tensor,
+        scalars: &Tensor,
+    ) -> Result<(Tensor, Tensor), candle_core::error::Error> {
+        self.common.forward_both(x, scalars)
     }
 
     pub fn get_optimizer(&self) -> Result<AdamW, error::Error> {
@@ -381,137 +410,98 @@ impl MultiOutputModel {
         data: &mut [MoveLog],
         optimiser: &mut AdamW,
     ) -> Result<(), candle_core::error::Error> {
-        let units: Vec<&dyn ModelUnit> =
-            vec![&self.policy_unit, &self.value_unit];
-        self.common.train(data, units, optimiser)?;
-        Ok(())
+        self.common.train(data, optimiser)
     }
 }
 
-// Uses a neural network to determine the winner from a
-// given board state.
+fn probs_to_move_policies(probs: &[f32]) -> Vec<MovePolicy> {
+    vec![
+        MovePolicy {
+            dir: utils::RIGHT,
+            p: probs[utils::RIGHT_IDX] as f64,
+        },
+        MovePolicy {
+            dir: utils::UP,
+            p: probs[utils::UP_IDX] as f64,
+        },
+        MovePolicy {
+            dir: utils::LEFT,
+            p: probs[utils::LEFT_IDX] as f64,
+        },
+        MovePolicy {
+            dir: utils::DOWN,
+            p: probs[utils::DOWN_IDX] as f64,
+        },
+    ]
+}
+
+// Uses a neural network to evaluate board states.
+// Uses RwLock so multiple MCTS threads can run read-only inference concurrently
+// while allowing safe weight reloads between training batches.
 pub struct NNEvaulator {
-    model: MultiOutputModel,
+    model: RwLock<MultiOutputModel>,
 }
 
 impl NNEvaulator {
     pub fn new() -> Result<Self, error::Error> {
         Ok(Self {
-            model: MultiOutputModel::new()?,
+            model: RwLock::new(MultiOutputModel::new()?),
         })
     }
 
     pub fn load_weights(
-        &mut self,
+        &self,
         path: &str,
     ) -> Result<(), candle_core::error::Error> {
-        self.model.load_weights(path)
+        self.model.write().unwrap().load_weights(path)
     }
 
-    // Takes in a single vector of points and encodes them into an 14x14
-    // tensor one hot encoded.
-    pub fn one_hot_encode(points: &Vec<Coord>) -> Tensor {
-        let mut grid: Vec<f32> = vec![0.0; BOARD_SIZE * BOARD_SIZE];
+    // Takes in a single vector of points and encodes them into a 13x13
+    // one-hot encoded tensor.
+    pub fn one_hot_encode(points: &[Coord]) -> Tensor {
+        let mut grid: Vec<f32> = vec![0.0; PLANE_SIZE];
 
         for coord in points {
-            // We shift the x and y over 1 to project them from the range [-1, 12]x[-1, 12] to [0, 13][0, 13].
-            let idx = coord.y_shifted(1) * (BOARD_SIZE) + coord.x_shifted(1);
-            grid[idx] = 1.0;
+            if let Some((gx, gy)) = shift_coord(coord) {
+                grid[gy * BOARD_SIZE + gx] = 1.0;
+            }
         }
-        Tensor::from_vec(grid, (BOARD_SIZE, BOARD_SIZE), &Device::Cpu)
-            .unwrap()
+        Tensor::from_vec(grid, (BOARD_SIZE, BOARD_SIZE), &Device::Cpu).unwrap()
     }
 
-    // The tensor will have a channel for :
-    // 1. Each snake's body.
-    // 2. Each snake's head.
-    // 3. Food.
-    //
-    // Currently only has support for 2 snakes playing.
-    // No support for obstacles and assumes a fixed board size of 10x10.
-    //
-    // The first snake layer represents the snake who is about to move.
-    //
-    // The model will have 2 outputs - which correspond to the snake layers.
-    //
-    // This means the tensor will be a 1x14x14.
-    //
-    // Snake 1 body layer 14x14.
-    // Snake 1 head layer 14x14.
-    // Snake 2 body layer 14x14.
-    // Snake 2 head layer 14x14.
-    // Food layer 14x14.
-    fn generate_input_tensor(board: &Board) -> Tensor {
-        // Generate a channel layer for each snake and their head.
-        let mut channels: Vec<Tensor> = vec![];
-        for snake in &board.snakes {
-            channels.push(NNEvaulator::one_hot_encode(&snake.body));
-            let head_channel = vec![snake.head.clone()];
-            channels.push(NNEvaulator::one_hot_encode(&head_channel));
-        }
-        // Add the food channel last.
-        channels.push(NNEvaulator::one_hot_encode(&board.food));
-        let mut walls = vec![];
-        for i in -1..=12 {
-            walls.push(Coord { x: i, y: -1 });
-            walls.push(Coord { x: -1, y: i });
-            walls.push(Coord { x: i, y: 12 });
-            walls.push(Coord { x: 12, y: i });
-        }
-        channels.push(NNEvaulator::one_hot_encode(&walls));
-        Tensor::stack(&channels, 0).unwrap()
+    pub fn generate_input_tensor(board: &Board) -> Tensor {
+        let mut grid = vec![0.0_f32; NUM_CHANNELS * PLANE_SIZE];
+        let mut scalars = [0.0_f32; SCALAR_DIM];
+        encode_board_into(board, None, &mut grid, &mut scalars);
+        Tensor::from_vec(
+            grid,
+            (NUM_CHANNELS, BOARD_SIZE, BOARD_SIZE),
+            &Device::Cpu,
+        )
+        .unwrap()
     }
 
-    // Generates a 1D tensor in the format of
-    // [My_Length, My_Health, Enemy_Length, Enemy_Health].
-    // Will have a length of 4.
-    fn generate_scalar_inputs(board: &Board) -> Tensor {
-        let mut scalars: Vec<f32> = vec![];
-        for snake in &board.snakes {
-            // Length normalized to max length of entire board.
-            scalars.push(snake.body.len() as f32 / (11.0 * 11.0));
-            // Health normalized to max health of 100.
-            scalars.push((snake.health as f32) / 100.0);
-        }
-        Tensor::from_vec(scalars, 4, &Device::Cpu).unwrap()
-    }
-
-    fn generate_input_scalar_batch(boards: &Vec<&Board>) -> Tensor {
-        let mut tensors = vec![];
-        for b in boards {
-            tensors.push(NNEvaulator::generate_scalar_inputs(b));
-        }
-        Tensor::stack(&tensors, 0).unwrap()
-    }
-
-    fn generate_input_tensor_batch(boards: &Vec<&Board>) -> Tensor {
-        let mut tensors = vec![];
-        for b in boards {
-            tensors.push(NNEvaulator::generate_input_tensor(b));
-        }
-        Tensor::stack(&tensors, 0).unwrap()
+    pub fn generate_input_tensor_batch(boards: &[&Board]) -> Tensor {
+        let items: Vec<(&Board, Option<&str>)> =
+            boards.iter().map(|&b| (b, None)).collect();
+        encode_batch(&items, &Device::Cpu).unwrap().0
     }
 }
 
 impl Evaluator for NNEvaulator {
-    fn predict_winner(&self, board: &Board, _: &str) -> String {
-        let input = NNEvaulator::generate_input_tensor_batch(&vec![&board])
-            .to_device(&self.model.common.device)
-            .unwrap();
-        let scalars = NNEvaulator::generate_input_scalar_batch(&vec![&board])
-            .to_device(&self.model.common.device)
-            .unwrap();
-
-        // Output is in the format batch X value.
-        let output = self.model.value_forward(&input, scalars).unwrap();
-        let output = output.squeeze(0).unwrap();
-        let output = output.to_vec1::<f32>().unwrap()[0];
-        // println!("value of board {}", output);
-        if output > 0.1 {
-            return board.snakes[0].id.clone();
+    fn predict_winner(&self, board: &Board, current_snake: &str) -> String {
+        let val = self.predict_value(board, current_snake, current_snake);
+        if val > 0.1 {
+            return current_snake.to_string();
         }
-        if output < -0.1 {
-            board.snakes[1].id.clone()
+        if val < -0.1 {
+            board
+                .snakes
+                .iter()
+                .find(|s| s.id != current_snake && !s.is_eliminated())
+                .or_else(|| board.snakes.iter().find(|s| s.id != current_snake))
+                .map(|s| s.id.clone())
+                .unwrap_or_else(|| "tie".to_string())
         } else {
             "tie".to_string()
         }
@@ -521,102 +511,290 @@ impl Evaluator for NNEvaulator {
         &self,
         board: &Board,
         target_snake: &str,
-        _current_snake: &str, // unused for the neural net evaluator.
+        _current_snake: &str,
     ) -> f32 {
-        // Currently there is no way to tell the neural network to predict the
-        // winner of anyone else besides the current snake.
-        //
-        // So we set the current snake to the target snake.
+        let model = self.model.read().unwrap();
+        let (input, scalars) =
+            encode_batch(&[(board, Some(target_snake))], &model.common.device)
+                .unwrap();
 
-        let snake = board.get_snake(target_snake);
-        let mut copy_board = board.clone();
-        utils::fix_snake_order(&mut copy_board, snake.clone());
-
-        let input = NNEvaulator::generate_input_tensor_batch(&vec![&board])
-            .to_device(&self.model.common.device)
-            .unwrap();
-        let scalars = NNEvaulator::generate_input_scalar_batch(&vec![&board])
-            .to_device(&self.model.common.device)
-            .unwrap();
-
-        // Output is in the format batch X value.
-        let output = self.model.value_forward(&input, scalars).unwrap();
-        let output = output.squeeze(0).unwrap();
-        output.to_vec1::<f32>().unwrap()[0]
+        let output = model.value_forward(&input, &scalars).unwrap();
+        output.squeeze(0).unwrap().to_vec1::<f32>().unwrap()[0]
     }
 
     fn predict_best_moves(
         &self,
         board: &Board,
-        _: &str,
-    ) -> Vec<super::evaulator::MovePolicy> {
-        let input = NNEvaulator::generate_input_tensor_batch(&vec![&board])
-            .to_device(&self.model.common.device)
-            .unwrap();
-        let scalars = NNEvaulator::generate_input_scalar_batch(&vec![&board])
-            .to_device(&self.model.common.device)
-            .unwrap();
-        let output = self.model.policy_forward(&input, scalars).unwrap();
-        // Apply softmax to the output to generate a probability distribution.
+        current_snake: &str,
+    ) -> Vec<MovePolicy> {
+        let model = self.model.read().unwrap();
+        let (input, scalars) =
+            encode_batch(&[(board, Some(current_snake))], &model.common.device)
+                .unwrap();
+        let output = model.policy_forward(&input, &scalars).unwrap();
         let output = candle_nn::ops::softmax(&output, 1).unwrap();
-        let output = output.squeeze(0).unwrap();
-        let output = output.to_vec1::<f32>().unwrap();
-        let mut policies = vec![];
-        policies.push(MovePolicy {
-            dir: utils::RIGHT,
-            p: output[utils::RIGHT_IDX] as f64,
+        let probs = output.squeeze(0).unwrap().to_vec1::<f32>().unwrap();
+        probs_to_move_policies(&probs)
+    }
+}
+
+enum BatchRequest {
+    Policy {
+        board: Board,
+        perspective: String,
+        reply: SyncSender<Vec<MovePolicy>>,
+    },
+    Value {
+        board: Board,
+        perspective: String,
+        reply: SyncSender<f32>,
+    },
+    ReloadWeights {
+        path: String,
+        reply: SyncSender<Result<(), String>>,
+    },
+    Shutdown,
+}
+
+/// Micro-batching inference worker for parallel self-play threads.
+/// Coalesces concurrent leaf evaluations into a single batched forward pass.
+pub struct BatchedNNEvaluator {
+    tx: Mutex<Sender<BatchRequest>>,
+    handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl BatchedNNEvaluator {
+    pub fn new(
+        max_batch_size: usize,
+        max_wait: Duration,
+    ) -> Result<Self, error::Error> {
+        let model = MultiOutputModel::new()?;
+        let (tx, rx) = mpsc::channel::<BatchRequest>();
+        let max_batch_size = max_batch_size.max(1);
+
+        let handle = thread::spawn(move || {
+            Self::worker_loop(model, rx, max_batch_size, max_wait);
         });
-        policies.push(MovePolicy {
-            dir: utils::UP,
-            p: output[utils::UP_IDX] as f64,
-        });
-        policies.push(MovePolicy {
-            dir: utils::LEFT,
-            p: output[utils::LEFT_IDX] as f64,
-        });
-        policies.push(MovePolicy {
-            dir: utils::DOWN,
-            p: output[utils::DOWN_IDX] as f64,
-        });
-        policies
+
+        Ok(Self {
+            tx: Mutex::new(tx),
+            handle: Mutex::new(Some(handle)),
+        })
+    }
+
+    pub fn load_weights(&self, path: &str) -> Result<(), String> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .lock()
+            .unwrap()
+            .send(BatchRequest::ReloadWeights {
+                path: path.to_string(),
+                reply: reply_tx,
+            })
+            .map_err(|e| e.to_string())?;
+        reply_rx.recv().map_err(|e| e.to_string())?
+    }
+
+    fn worker_loop(
+        mut model: MultiOutputModel,
+        rx: Receiver<BatchRequest>,
+        max_batch_size: usize,
+        max_wait: Duration,
+    ) {
+        let mut pending: Vec<BatchRequest> = Vec::with_capacity(max_batch_size);
+
+        while let Ok(first) = rx.recv() {
+            match first {
+                BatchRequest::Shutdown => break,
+                BatchRequest::ReloadWeights { path, reply } => {
+                    let res =
+                        model.load_weights(&path).map_err(|e| e.to_string());
+                    let _ = reply.send(res);
+                    continue;
+                }
+                req => pending.push(req),
+            }
+
+            let deadline = Instant::now() + max_wait;
+            let mut should_shutdown = false;
+            let mut deferred_reload: Option<(String, SyncSender<Result<(), String>>)> =
+                None;
+
+            while pending.len() < max_batch_size {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                let next = if remaining.is_zero() {
+                    rx.try_recv().ok()
+                } else {
+                    rx.recv_timeout(remaining).ok()
+                };
+                match next {
+                    Some(BatchRequest::Shutdown) => {
+                        should_shutdown = true;
+                        break;
+                    }
+                    Some(BatchRequest::ReloadWeights { path, reply }) => {
+                        deferred_reload = Some((path, reply));
+                        break;
+                    }
+                    Some(req) => pending.push(req),
+                    None => break,
+                }
+            }
+
+            // Run ONE batched forward pass for all queued policy + value requests.
+            let items: Vec<(&Board, Option<&str>)> = pending
+                .iter()
+                .map(|req| match req {
+                    BatchRequest::Policy {
+                        board, perspective, ..
+                    }
+                    | BatchRequest::Value {
+                        board, perspective, ..
+                    } => (board, Some(perspective.as_str())),
+                    _ => unreachable!(),
+                })
+                .collect();
+
+            if let Ok((input, scalars)) =
+                encode_batch(&items, &model.common.device)
+            {
+                if let Ok((policy_logits, values)) =
+                    model.forward_both(&input, &scalars)
+                {
+                    let probs = candle_nn::ops::softmax(&policy_logits, 1)
+                        .unwrap()
+                        .to_vec2::<f32>()
+                        .unwrap();
+                    let vals = values.to_vec2::<f32>().unwrap();
+
+                    for (i, req) in pending.drain(..).enumerate() {
+                        match req {
+                            BatchRequest::Policy { reply, .. } => {
+                                let _ =
+                                    reply.send(probs_to_move_policies(&probs[i]));
+                            }
+                            BatchRequest::Value { reply, .. } => {
+                                let _ = reply.send(vals[i][0]);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            pending.clear();
+
+            if let Some((path, reply)) = deferred_reload {
+                let res = model.load_weights(&path).map_err(|e| e.to_string());
+                let _ = reply.send(res);
+            }
+            if should_shutdown {
+                break;
+            }
+        }
+    }
+}
+
+impl Drop for BatchedNNEvaluator {
+    fn drop(&mut self) {
+        if let Ok(tx) = self.tx.lock() {
+            let _ = tx.send(BatchRequest::Shutdown);
+        }
+        if let Ok(mut guard) = self.handle.lock() {
+            if let Some(handle) = guard.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+impl Evaluator for BatchedNNEvaluator {
+    fn predict_winner(&self, board: &Board, current_snake: &str) -> String {
+        let val = self.predict_value(board, current_snake, current_snake);
+        if val > 0.1 {
+            return current_snake.to_string();
+        }
+        if val < -0.1 {
+            board
+                .snakes
+                .iter()
+                .find(|s| s.id != current_snake && !s.is_eliminated())
+                .or_else(|| board.snakes.iter().find(|s| s.id != current_snake))
+                .map(|s| s.id.clone())
+                .unwrap_or_else(|| "tie".to_string())
+        } else {
+            "tie".to_string()
+        }
+    }
+
+    fn predict_value(
+        &self,
+        board: &Board,
+        target_snake: &str,
+        _current_snake: &str,
+    ) -> f32 {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .lock()
+            .unwrap()
+            .send(BatchRequest::Value {
+                board: board.clone(),
+                perspective: target_snake.to_string(),
+                reply: reply_tx,
+            })
+            .unwrap();
+        reply_rx.recv().unwrap()
+    }
+
+    fn predict_best_moves(
+        &self,
+        board: &Board,
+        current_snake: &str,
+    ) -> Vec<MovePolicy> {
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        self.tx
+            .lock()
+            .unwrap()
+            .send(BatchRequest::Policy {
+                board: board.clone(),
+                perspective: current_snake.to_string(),
+                reply: reply_tx,
+            })
+            .unwrap();
+        reply_rx.recv().unwrap()
     }
 }
 
 #[cfg(test)]
 mod test {
-
-    use core::f32;
-
     use crate::config::{self, MonteCarloConfig};
     use crate::montecarlo;
     use crate::test_utils::scenarios::{
         get_board, get_scenario, AVOID_DEATH_ADVANCED, AVOID_DEATH_GET_FOOD,
     };
-
     use crate::utils::dir_to_string;
 
     use super::*;
 
-    // Verifies basic behavior about the snake.
+    // Verifies basic behavior about one-hot encoding on a 13x13 grid (-1..=11).
     #[test]
     fn test_one_channel() -> Result<(), Box<dyn std::error::Error>> {
-        let mut vec: Vec<Coord> = vec![];
-        vec.push(Coord { x: 10, y: 10 });
-        vec.push(Coord { x: 0, y: 0 });
-        vec.push(Coord { x: 5, y: 5 });
-        vec.push(Coord { x: 3, y: 10 });
-        vec.push(Coord { x: -1, y: 12 });
+        let vec = vec![
+            Coord { x: 10, y: 10 },
+            Coord { x: 0, y: 0 },
+            Coord { x: 5, y: 5 },
+            Coord { x: 3, y: 10 },
+            Coord { x: -1, y: 11 },
+        ];
 
         let tensor = NNEvaulator::one_hot_encode(&vec);
         let o_vec = tensor.to_vec2::<f32>()?;
 
-        println!("nested tensor: {:?}", o_vec);
-
+        assert_eq!(o_vec.len(), BOARD_SIZE);
         assert_eq!(o_vec[11][11], 1.0);
         assert_eq!(o_vec[1][1], 1.0);
         assert_eq!(o_vec[6][6], 1.0);
         assert_eq!(o_vec[11][4], 1.0);
-        assert_eq!(o_vec[13][0], 1.0);
+        assert_eq!(o_vec[12][0], 1.0);
 
         Ok(())
     }
@@ -627,7 +805,19 @@ mod test {
 
         let tensor = NNEvaulator::generate_input_tensor(&board.board);
 
-        assert_eq!(tensor.dims(), [6, 14, 14]);
+        assert_eq!(tensor.dims(), [6, BOARD_SIZE, BOARD_SIZE]);
+
+        // Verify wall channel sits directly adjacent to 11x11 board edges (0 and 12).
+        let channels = tensor.to_vec3::<f32>()?;
+        let walls = &channels[5];
+        for i in 0..BOARD_SIZE {
+            assert_eq!(walls[0][i], 1.0);
+            assert_eq!(walls[BOARD_SIZE - 1][i], 1.0);
+            assert_eq!(walls[i][0], 1.0);
+            assert_eq!(walls[i][BOARD_SIZE - 1], 1.0);
+        }
+        assert_eq!(walls[1][1], 0.0);
+        assert_eq!(walls[BOARD_SIZE - 2][BOARD_SIZE - 2], 0.0);
 
         Ok(())
     }
@@ -638,8 +828,28 @@ mod test {
         let boards = vec![&board.board, &board.board];
         let tensor = NNEvaulator::generate_input_tensor_batch(&boards);
 
-        assert_eq!(tensor.dims(), [2, 6, 14, 14]);
+        assert_eq!(tensor.dims(), [2, 6, BOARD_SIZE, BOARD_SIZE]);
 
+        Ok(())
+    }
+
+    #[test]
+    fn perspective_changes_encoded_channels() -> Result<(), Box<dyn std::error::Error>> {
+        let board = get_board().board;
+        let id0 = board.snakes[0].id.clone();
+        let id1 = board.snakes[1].id.clone();
+
+        let (t0, _) = encode_batch(&[(&board, Some(&id0))], &Device::Cpu)?;
+        let (t1, _) = encode_batch(&[(&board, Some(&id1))], &Device::Cpu)?;
+
+        let c0 = t0.squeeze(0)?.to_vec3::<f32>()?;
+        let c1 = t1.squeeze(0)?.to_vec3::<f32>()?;
+
+        // Snake 0's body channel in t0 must equal enemy's body channel in t1, and vice versa.
+        assert_eq!(c0[0], c1[2]);
+        assert_eq!(c0[1], c1[3]);
+        assert_eq!(c0[2], c1[0]);
+        assert_eq!(c0[3], c1[1]);
         Ok(())
     }
 
@@ -648,8 +858,7 @@ mod test {
         let board = get_board();
         let nn_eval = NNEvaulator::new()?;
 
-        // Expect that it returned a valid string
-        assert!(nn_eval.predict_winner(&board.board, &board.you.id).len() > 0);
+        assert!(!nn_eval.predict_winner(&board.board, &board.you.id).is_empty());
 
         Ok(())
     }
@@ -659,85 +868,69 @@ mod test {
         let board = get_board();
         let nn_eval = NNEvaulator::new()?;
 
-        // Expect that it returned a length 4 vec.
-        assert!(
+        assert_eq!(
             nn_eval
                 .predict_best_moves(&board.board, &board.you.id)
-                .len()
-                == 4
+                .len(),
+            4
         );
 
         Ok(())
     }
 
     #[test]
+    fn batched_evaluator_handles_concurrent_requests(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let board = get_board();
+        let batched =
+            std::sync::Arc::new(BatchedNNEvaluator::new(8, Duration::from_micros(500))?);
+
+        let mut handles = vec![];
+        for i in 0..4 {
+            let b = board.board.clone();
+            let snake_id = board.board.snakes[i % 2].id.clone();
+            let eval = batched.clone();
+            handles.push(thread::spawn(move || {
+                let policy = eval.predict_best_moves(&b, &snake_id);
+                let val = eval.predict_value(&b, &snake_id, &snake_id);
+                assert_eq!(policy.len(), 4);
+                assert!((-1.0..=1.0).contains(&val));
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires trained weights at ../data/models/basic.safetensor"]
     fn verify_policy_layer() -> Result<(), Box<dyn std::error::Error>> {
         let game_state = get_scenario(AVOID_DEATH_GET_FOOD);
-        let mut evaulator = NNEvaulator::new()?;
+        let evaulator = NNEvaulator::new()?;
 
-        print!("Board \n{}-\n", game_state.board.to_string());
-        println!("You - id: {}", game_state.you.id);
         let weights = std::path::Path::new("../data/models/basic.safetensor");
-
-        let mut config = MonteCarloConfig::default();
-        config.evaulator = config::Evaluator::NEURAL;
-
-        let mut tree = montecarlo::tree::Tree::new(
-            config,
-            game_state.board.clone(),
-            game_state.board.snakes[0].clone(),
-        );
-
-        let tree_moves = tree.get_best_move_with_policy();
-
         if weights.exists() {
-            println!("loading existing weights");
             evaulator.load_weights("../data/models/basic.safetensor")?;
         }
         let moves =
             evaulator.predict_best_moves(&game_state.board, &game_state.you.id);
 
-        println!("best move for: {}", game_state.you.id);
-
         let best_move =
             moves.iter().max_by(|m1, m2| m1.p.total_cmp(&m2.p)).unwrap();
-
-        let mut m_board = game_state.board.clone();
-
-        m_board.execute(&game_state.you.id, best_move.dir, false);
-
-        println!("Is terminal {}", m_board.is_terminal());
-
-        println!("Winner is {:?}", m_board.get_endstate());
-
-        print!("Board \n{}-\n", m_board.to_string());
-
         let best_move = dir_to_string(best_move.dir);
-
-        evaulator.predict_winner(&m_board, &game_state.you.id);
-
-        for m in &moves {
-            println!("policy move {} - {:?}", dir_to_string(m.dir), m.p)
-        }
-
-        println!(" ------ ");
-
-        for m in &tree_moves.1 {
-            println!("tree move {} - {:?}", dir_to_string(m.dir), m.p)
-        }
-
         assert_eq!(best_move, "up");
 
         Ok(())
     }
 
     #[test]
+    #[ignore = "requires trained weights at ../data/models/basic.safetensor"]
     fn verify_value_layer() -> Result<(), Box<dyn std::error::Error>> {
         let game_state = get_scenario(AVOID_DEATH_ADVANCED);
-        let mut evaulator = NNEvaulator::new()?;
+        let evaulator = NNEvaulator::new()?;
 
         let weights = std::path::Path::new("../data/models/basic.safetensor");
-
         if weights.exists() {
             evaulator.load_weights("../data/models/basic.safetensor")?;
         }
@@ -755,10 +948,7 @@ mod test {
         let game_state = get_scenario(AVOID_DEATH_GET_FOOD);
         let evaulator = NNEvaulator::new()?;
 
-        let best_moves =
-            evaulator.predict_best_moves(&game_state.board, &game_state.you.id);
-
-        let mut config = MonteCarloConfig::default();
+        let mut config = MonteCarloConfig::training(20);
         config.evaulator = config::Evaluator::NEURAL;
         let mut tree = montecarlo::tree::Tree::new(
             config,
@@ -768,22 +958,6 @@ mod test {
 
         let tree_best_moves = tree.get_best_move_with_policy();
 
-        for m in &best_moves {
-            // Print out the move and policy value
-            println!("move {} - policy value {}", dir_to_string(m.dir), m.p);
-        }
-
-        println!(" ------ ");
-
-        for m in &tree_best_moves.1 {
-            // Print out the move and policy value
-            println!(
-                "tree move {} - policy value {}",
-                dir_to_string(m.dir),
-                m.p
-            );
-        }
-
         let move_log = MoveLog {
             player: game_state.you.id.clone(),
             board: game_state.board.clone(),
@@ -791,10 +965,8 @@ mod test {
             policy: tree_best_moves.1,
         };
 
-        evaulator.model.train(
-            &mut vec![move_log],
-            &mut evaulator.model.get_optimizer()?,
-        )?;
+        let model = evaulator.model.read().unwrap();
+        model.train(&mut vec![move_log], &mut model.get_optimizer()?)?;
 
         Ok(())
     }

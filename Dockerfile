@@ -1,25 +1,24 @@
-FROM rust:1.67
+FROM rust:1.88-slim AS builder
 
-# 1. Create a new empty shell project
-RUN USER=root cargo new --bin rusty_snake
-WORKDIR /rusty_snake
+WORKDIR /app
 
-# 2. Copy our manifests
-COPY ./Cargo.lock ./Cargo.lock
-COPY ./Cargo.toml ./Cargo.toml
+# Copy workspace manifests and source crates
+COPY Cargo.toml Cargo.lock ./
+COPY lib ./lib
+COPY server ./server
+COPY trainer ./trainer
+COPY battler ./battler
 
-# 3. Build only the dependencies to cache them
-RUN cargo build --release
-RUN rm src/*.rs
+# Build the battlesnake server binary in release mode
+RUN cargo build --release --package snake_server
 
-# 4. Now that the dependency is built, copy your source code
-COPY ./src ./src
+FROM debian:bookworm-slim
 
-# 5. Build for release.
-RUN rm ./target/release/deps/rusty_snake*
-RUN cargo install --path .
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates && rm -rf /var/lib/apt/lists/*
 
-# 6. Configure Rocket correctly.
-COPY ./Rocket.toml ./Rocket.toml
+WORKDIR /app
 
-CMD rusty_snake
+COPY --from=builder /app/target/release/snake_server /usr/local/bin/snake_server
+COPY Rocket.toml ./Rocket.toml
+
+CMD ["snake_server"]

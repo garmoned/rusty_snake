@@ -1,4 +1,4 @@
-use std::rc::Rc;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -13,7 +13,7 @@ pub struct MovePolicy {
 }
 
 // Evaluates who will win from a given board state.
-pub trait Evaluator {
+pub trait Evaluator: Send + Sync {
     // Given a board state and id of player about to move
     // predicts the most likely winner of the game.
     fn predict_winner(&self, board: &Board, current_snake: &str) -> String;
@@ -35,36 +35,37 @@ pub trait Evaluator {
     ) -> Vec<MovePolicy>;
 }
 
-// An evaulator which makes random moves to decide the winner.
+// An evaluator which makes random moves to decide the winner.
 pub struct RREvaulator {
-    // Too lazy to do ownership stuff for just a helper object.
-    snake_tracker: Rc<SnakeTracker>,
+    snake_tracker: Arc<SnakeTracker>,
 }
 
 impl RREvaulator {
-    pub fn new(snake_tracker: Rc<SnakeTracker>) -> Self {
-        Self {
-            snake_tracker: snake_tracker.clone(),
-        }
+    pub fn new(snake_tracker: Arc<SnakeTracker>) -> Self {
+        Self { snake_tracker }
     }
 }
 
 impl Evaluator for RREvaulator {
     fn predict_winner(&self, board: &Board, current_snake: &str) -> String {
+        const MAX_ROLLOUT_STEPS: usize = 1000;
         let mut board_copy = board.clone();
         let mut end_state = board_copy.get_endstate();
         let mut current_snake = current_snake;
-        while !end_state.is_terminal() {
-            board_copy.execute_random_move(current_snake);
-            end_state = board_copy.get_endstate();
-            current_snake = self.snake_tracker.get_next_snake(current_snake)
+        let mut steps = 0;
+
+        while !end_state.is_terminal() && steps < MAX_ROLLOUT_STEPS {
+            if !board_copy.get_snake(current_snake).is_eliminated() {
+                board_copy.execute_random_move(current_snake);
+                end_state = board_copy.get_endstate();
+            }
+            current_snake = self.snake_tracker.get_next_snake(current_snake);
+            steps += 1;
         }
         match end_state {
             crate::board::EndState::Winner(winner) => winner,
             crate::board::EndState::Tie => "Tie".to_string(),
-            crate::board::EndState::Playing => {
-                panic!("somehow the end state ended with playing")
-            }
+            crate::board::EndState::Playing => "Tie".to_string(),
         }
     }
 
@@ -77,29 +78,31 @@ impl Evaluator for RREvaulator {
         let winner = self.predict_winner(board, current_snake);
         if winner == target_snake {
             1.0
+        } else if winner == "Tie" {
+            0.0
         } else {
             -1.0
         }
     }
 
     fn predict_best_moves(&self, _: &Board, _: &str) -> Vec<MovePolicy> {
-        // return an even distribution of moves.
+        // Return a normalized uniform distribution of moves.
         vec![
             MovePolicy {
                 dir: (1, 0),
-                p: 1.0,
+                p: 0.25,
             },
             MovePolicy {
                 dir: (0, 1),
-                p: 1.0,
+                p: 0.25,
             },
             MovePolicy {
                 dir: (-1, 0),
-                p: 1.0,
+                p: 0.25,
             },
             MovePolicy {
                 dir: (0, -1),
-                p: 1.0,
+                p: 0.25,
             },
         ]
     }

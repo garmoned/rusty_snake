@@ -2,47 +2,65 @@ use crate::{
     models::{Board, Coord},
     utils,
 };
-use std::{collections::VecDeque, convert::TryInto};
+use std::collections::VecDeque;
 
 // TODO: Optimize this to floodfill for each snake
 // so we don't have to floodfill multiple times per scoring
 pub fn floodfill(board: &Board, snake_id: &str) -> usize {
-    let mut filled_count = 0;
-    let mut barriers = vec![
-        vec![false; board.width.try_into().unwrap()];
-        board.height.try_into().unwrap()
-    ];
-    let mut filled_tiles = vec![
-        vec![false; board.width.try_into().unwrap()];
-        board.height.try_into().unwrap()
-    ];
-    let mut target_snake = board.snakes.first().unwrap();
+    let width = board.width as usize;
+    let height = board.height as usize;
+    let width_i32 = board.width();
+    let height_i32 = board.height();
+    let total_cells = width * height;
+
+    let mut barriers = vec![false; total_cells];
+    let mut filled_tiles = vec![false; total_cells];
+
+    let mut target_snake = None;
     for snake in &board.snakes {
         if snake.id == snake_id {
-            target_snake = snake;
+            target_snake = Some(snake);
+        }
+        if snake.is_eliminated() {
+            continue;
         }
         for coord in &snake.body {
-            barriers[coord.x()][coord.y()] = true
+            if coord.in_bounds(width_i32, height_i32) {
+                barriers[coord.y() * width + coord.x()] = true;
+            }
         }
     }
-    let mut q = VecDeque::<Coord>::new();
-    let start_head = target_snake.body.first().unwrap();
+
+    let target_snake = match target_snake {
+        Some(s) if !s.is_eliminated() && !s.body.is_empty() => s,
+        _ => return 0,
+    };
+
+    let start_head = &target_snake.body[0];
+    if !start_head.in_bounds(width_i32, height_i32) {
+        return 0;
+    }
+
+    let mut filled_count = 0;
+    let mut q = VecDeque::<Coord>::with_capacity(total_cells);
     q.push_back(start_head.clone());
-    while !q.is_empty() {
-        let expand_from = q.pop_front().unwrap();
-        for (x, y) in utils::DIRECTIONS {
-            let mut new_explore = Coord::default();
-            new_explore.x = expand_from.x + x;
-            new_explore.y = expand_from.y + y;
+
+    while let Some(expand_from) = q.pop_front() {
+        for (dy, dx) in utils::DIRECTIONS {
+            let new_explore = Coord {
+                x: expand_from.x + dx,
+                y: expand_from.y + dy,
+            };
+            if !new_explore.in_bounds(width_i32, height_i32) {
+                continue;
+            }
+            let idx = new_explore.y() * width + new_explore.x();
             // If the space is empty, in bounds, and unexplored mark it as accessible
             // and push it to be explored further from
-            if new_explore.in_bounds(board.width(), board.height())
-                && !barriers[new_explore.x()][new_explore.y()]
-                && !filled_tiles[new_explore.x()][new_explore.y()]
-            {
-                q.push_back(new_explore.clone());
-                filled_tiles[new_explore.x()][new_explore.y()] = true;
+            if !barriers[idx] && !filled_tiles[idx] {
+                filled_tiles[idx] = true;
                 filled_count += 1;
+                q.push_back(new_explore);
             }
         }
     }
@@ -62,5 +80,15 @@ mod test {
         let game_state = get_board().board;
         assert_eq!(floodfill(&game_state, "long_snake"), 118);
         assert_eq!(floodfill(&game_state, "short_snake"), 118);
+    }
+
+    #[test]
+    fn test_flood_fill_non_square_board() {
+        let mut board = get_board().board;
+        board.width = 15;
+        board.height = 11;
+        // Ensure non-square board does not panic and computes reachable tiles accurately.
+        let fill = floodfill(&board, "long_snake");
+        assert_eq!(fill, 15 * 11 - 3);
     }
 }

@@ -2,11 +2,17 @@ use rayon::prelude::*;
 use std::collections::HashMap;
 use std::ops::Add;
 use std::sync::mpsc::channel;
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::{
-    config::MonteCarloConfig,
+    config::{Evaluator as EvaluatorKind, MonteCarloConfig},
     models::{Battlesnake, Board},
+    montecarlo::{
+        evaulator::{Evaluator, RREvaulator},
+        nn_evaluator::NNEvaulator,
+        tree::SnakeTracker,
+    },
     utils,
 };
 
@@ -17,6 +23,7 @@ pub struct Multitree {
     config: MonteCarloConfig,
     starting_board: Board,
     starting_snake: Battlesnake,
+    evaluator: Option<Arc<dyn Evaluator>>,
 }
 
 impl Multitree {
@@ -30,19 +37,65 @@ impl Multitree {
             config,
             starting_board,
             starting_snake,
+            evaluator: None,
         }
     }
+
+    pub fn new_with_evaluator(
+        config: MonteCarloConfig,
+        starting_board: Board,
+        starting_snake: Battlesnake,
+        evaluator: Arc<dyn Evaluator>,
+    ) -> Self {
+        Self {
+            num_trees: utils::read_env("NUM_TREES", 10),
+            config,
+            starting_board,
+            starting_snake,
+            evaluator: Some(evaluator),
+        }
+    }
+
+    fn resolve_evaluator(&self) -> Arc<dyn Evaluator> {
+        if let Some(ref eval) = self.evaluator {
+            return eval.clone();
+        }
+        match self.config.evaulator {
+            EvaluatorKind::RANDOM => {
+                let mut ordered = self.starting_board.clone();
+                utils::fix_snake_order(
+                    &mut ordered,
+                    self.starting_snake.clone(),
+                );
+                Arc::new(RREvaulator::new(Arc::new(SnakeTracker::new(
+                    &ordered,
+                ))))
+            }
+            EvaluatorKind::NEURAL => {
+                let nn = NNEvaulator::new().unwrap();
+                let weight_path =
+                    std::path::Path::new("./data/models/basic.safetensor");
+                if weight_path.exists() {
+                    nn.load_weights(weight_path.to_str().unwrap()).unwrap();
+                }
+                Arc::new(nn)
+            }
+        }
+    }
+
     pub fn get_best_move(&mut self) -> (i32, i32) {
         let start_time = Instant::now();
+        let evaluator = self.resolve_evaluator();
         let mut dir_map = HashMap::<Dir, i32>::new();
         let (sender, reciever) = channel();
         (0..self.num_trees)
             .into_par_iter()
             .for_each_with(sender, |s, _| {
-                let mut tree = Tree::new(
+                let mut tree = Tree::new_with_evaulator(
                     self.config.clone(),
                     self.starting_board.clone(),
                     self.starting_snake.clone(),
+                    evaluator.clone(),
                 );
                 tree.get_best_move_with_start_time(start_time);
                 s.send(tree.get_root_scores()).unwrap()

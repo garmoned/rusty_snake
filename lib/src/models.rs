@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{collections::HashMap, convert::TryInto, ops::Add, usize};
+use std::{collections::HashMap, convert::TryInto, ops::Add};
 
-#[derive(Deserialize, Serialize, Debug)]
+#[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct Game {
     pub id: String,
     pub ruleset: HashMap<String, Value>,
@@ -92,7 +92,7 @@ impl Coord {
     }
 }
 
-#[derive(Deserialize, Serialize, Debug)]
+#[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct GameState {
     pub game: Game,
     pub turn: u32,

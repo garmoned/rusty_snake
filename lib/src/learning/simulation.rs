@@ -1,20 +1,20 @@
 use crate::montecarlo::evaulator::{Evaluator, MovePolicy};
-use crate::montecarlo::nn_evaluator::NNEvaulator;
+use crate::montecarlo::nn_evaluator::BatchedNNEvaluator;
 use crate::utils;
 use crate::{
     config::MonteCarloConfig,
-    models::Board,
+    models::{Board, Coord},
     montecarlo::{nn_evaluator::MultiOutputModel, tree::Tree},
 };
 use candle_nn::AdamW;
-use rand::random;
+use rand::{random, Rng};
 use rayon::iter::{IntoParallelIterator, ParallelIterator};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::path::Path;
 use std::sync::mpsc::channel;
 use std::sync::Arc;
-use std::sync::Mutex;
-use std::usize;
+use std::time::Duration;
 use std::{collections::HashMap, fs};
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
@@ -97,6 +97,9 @@ impl Iterator for DataIterator {
 }
 
 const RB_SIZE: usize = 50_000;
+const WEIGHT_PATH: &str = "./data/models/basic.safetensor";
+const DEFAULT_TRAIN_MCTS_ITERS: i64 = 150;
+const MAX_GAME_TURNS: usize = 500;
 
 struct MoveLogger {
     current_game: Vec<MoveLog>,
@@ -189,23 +192,22 @@ impl MoveLogger {
 struct NNAgent {
     starting_snake_id: String,
     config: MonteCarloConfig,
-    evaulator: Arc<Mutex<dyn Evaluator>>,
+    evaulator: Arc<dyn Evaluator>,
 }
 
 impl NNAgent {
-    pub fn new(snake: String, evaulator: Arc<Mutex<dyn Evaluator>>) -> Self {
-        let config = MonteCarloConfig::default();
+    pub fn new(
+        snake: String,
+        evaulator: Arc<dyn Evaluator>,
+        config: MonteCarloConfig,
+    ) -> Self {
         Self {
-            starting_snake_id: snake.clone(),
+            starting_snake_id: snake,
             config,
             evaulator,
         }
     }
 }
-
-unsafe impl Sync for NNAgent {}
-
-unsafe impl Send for NNAgent {}
 
 impl Agent for NNAgent {
     fn id(&self) -> &str {
@@ -235,7 +237,7 @@ struct BasicAgent {
 impl BasicAgent {
     pub fn new(snake: String) -> Self {
         Self {
-            starting_snake_id: snake.clone(),
+            starting_snake_id: snake,
             config: MonteCarloConfig::default(),
         }
     }
@@ -301,10 +303,59 @@ pub struct TrainerConfig {
     pub run_mode: RunMode,
 }
 
+/// Randomizes starting snake positions on the board as 3 distinct contiguous
+/// non-overlapping segments so self-play explores diverse games without
+/// triggering stacked-body self-collision on turn 0.
+fn randomize_starting_board(template: &Board) -> Board {
+    let mut board = template.clone();
+    let mut rng = rand::thread_rng();
+    let width = board.width as i32;
+    let height = board.height as i32;
+
+    if width < 5 || height < 5 {
+        return board;
+    }
+
+    let mut used: Vec<Coord> = Vec::with_capacity(board.snakes.len() * 3);
+    for snake in &mut board.snakes {
+        let mut placed = None;
+        for _ in 0..100 {
+            let hx = rng.gen_range(2..width - 2);
+            let hy = rng.gen_range(2..height - 2);
+            let dir = utils::DIRECTIONS[rng.gen_range(0..utils::DIRECTIONS.len())];
+            let segs = vec![
+                Coord { x: hx, y: hy },
+                Coord {
+                    x: hx - dir.1,
+                    y: hy - dir.0,
+                },
+                Coord {
+                    x: hx - 2 * dir.1,
+                    y: hy - 2 * dir.0,
+                },
+            ];
+            if segs.iter().all(|c| !used.contains(c)) {
+                placed = Some(segs);
+                break;
+            }
+        }
+        if let Some(segs) = placed {
+            used.extend(segs.iter().cloned());
+            snake.head = segs[0].clone();
+            snake.body = segs;
+            snake.length = 3;
+            snake.health = 100;
+            snake.eliminated_cause = None;
+        }
+    }
+    board.food.clear();
+    board.add_food();
+    board
+}
+
 // Trains a given model through self play.
 pub struct Trainer {
     // The configured agents.
-    // Will eventually hold a shared reference to the model being trained.
     agents: Vec<Box<dyn Agent + Sync + Send>>,
 
     // Stores the moves to be trained on between batches.
@@ -313,19 +364,17 @@ pub struct Trainer {
     // Configuration for the trainer.
     config: TrainerConfig,
 
-    // The initial board state that all games will start from.
+    // The initial board state template.
     init_board: Board,
 
     // The network to train.
-    //
-    // This should be an interface so we can train different models.
     model: MultiOutputModel,
 
     // Optimiser to be used throughout the entire RL training process.
     optimiser: AdamW,
 
-    // The shared nn evaluator used by multiple agents.
-    evaluator: Arc<Mutex<NNEvaulator>>,
+    // Shared batched NN evaluator used by parallel self-play agents.
+    evaluator: Arc<BatchedNNEvaluator>,
 }
 
 pub struct GameRun {}
@@ -335,81 +384,114 @@ impl Trainer {
         board: &Board,
         config: TrainerConfig,
     ) -> Result<Self, candle_core::error::Error> {
-        let mut agent: Vec<Box<dyn Agent + Sync + Send>> = vec![];
+        let mut agents: Vec<Box<dyn Agent + Sync + Send>> = vec![];
 
-        let evaulator = Arc::new(Mutex::new(NNEvaulator::new().unwrap()));
+        let max_batch = (config.batch_size as usize).clamp(1, 64);
+        let evaluator = Arc::new(BatchedNNEvaluator::new(
+            max_batch,
+            Duration::from_micros(300),
+        )?);
+        let eval_trait: Arc<dyn Evaluator> = evaluator.clone();
+
+        let train_iters =
+            utils::read_env("TRAIN_MCTS_ITERATIONS", DEFAULT_TRAIN_MCTS_ITERS);
 
         if config.run_mode == RunMode::BenchMark {
             for (i, snake) in board.snakes.iter().enumerate() {
-                // Make the first agent use the neural net.
                 if i == 0 {
                     println!(
                         "Snake with id {} using neural network",
-                        snake.id.clone()
+                        snake.id
                     );
-                    agent.push(Box::from(NNAgent::new(
+                    agents.push(Box::from(NNAgent::new(
                         snake.id.clone(),
-                        evaulator.clone(),
+                        eval_trait.clone(),
+                        MonteCarloConfig::default(),
                     )));
                 } else {
-                    agent.push(Box::from(BasicAgent::new(snake.id.clone())));
+                    agents.push(Box::from(BasicAgent::new(snake.id.clone())));
                 }
             }
         } else {
-            // When training run with a full neural network for self play on both sides.
+            let train_mc_config = MonteCarloConfig::training(train_iters);
             for snake in &board.snakes {
-                agent.push(Box::from(NNAgent::new(
+                agents.push(Box::from(NNAgent::new(
                     snake.id.clone(),
-                    evaulator.clone(),
+                    eval_trait.clone(),
+                    train_mc_config.clone(),
                 )));
             }
         }
 
-        let training_model = MultiOutputModel::new()?;
+        let mut training_model = MultiOutputModel::new()?;
+        let weight_path = Path::new(WEIGHT_PATH);
+        if weight_path.exists() {
+            // Load existing weights into BOTH the training model and the self-play evaluator
+            // so resuming training never overwrites prior progress with random weights.
+            training_model.load_weights(WEIGHT_PATH)?;
+            evaluator.load_weights(WEIGHT_PATH).map_err(|e| {
+                candle_core::Error::Msg(format!(
+                    "Failed to load evaluator weights: {}",
+                    e
+                ))
+            })?;
+        }
         let optimiser = training_model.get_optimizer()?;
 
-        let weight_path =
-            std::path::Path::new("./data/models/basic.safetensor");
-        if weight_path.exists() {
-            evaulator
-                .lock()
-                .unwrap()
-                .load_weights(weight_path.to_str().unwrap())
-                .unwrap();
-        }
-
         Ok(Self {
-            agents: agent,
+            agents,
             move_logger: MoveLogger::new(),
             config,
             init_board: board.clone(),
-            // We should clean up these unwraps.
             model: training_model,
             optimiser,
-            evaluator: evaulator,
+            evaluator,
         })
     }
 
     fn train(&mut self) -> Result<(), candle_core::error::Error> {
         let buffer_view = self.move_logger.get_move_view();
+        if buffer_view.is_empty() {
+            println!("Skipping training step: replay buffer is empty");
+            return Ok(());
+        }
         self.model.train(buffer_view, &mut self.optimiser)?;
         println!("Training run finished");
-        self.model.save_weights("./data/models/basic.safetensor")?;
 
-        // After a full training run - reload all of the NN evaluators off of the saved weights.
-        self.evaluator
-            .lock()
-            .unwrap()
-            .load_weights("./data/models/basic.safetensor")
+        if let Some(parent) = Path::new(WEIGHT_PATH).parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                candle_core::Error::Msg(format!(
+                    "Failed to create model directory {:?}: {}",
+                    parent, e
+                ))
+            })?;
+        }
+        self.model.save_weights(WEIGHT_PATH)?;
+
+        // Reload the batched self-play evaluator with the newly saved weights.
+        self.evaluator.load_weights(WEIGHT_PATH).map_err(|e| {
+            candle_core::Error::Msg(format!(
+                "Failed to reload evaluator weights: {}",
+                e
+            ))
+        })
     }
 
     fn play_game(&self, move_logger: &mut MoveLogger) {
-        let mut board = self.init_board.clone();
+        let mut board = if self.config.run_mode == RunMode::Train {
+            randomize_starting_board(&self.init_board)
+        } else {
+            self.init_board.clone()
+        };
         let mut state = board.get_endstate();
-        while !state.is_terminal() {
+        let mut turns = 0;
+        while !state.is_terminal() && turns < MAX_GAME_TURNS {
             for i in 0..self.agents.len() {
                 let agent = &self.agents[i];
-                let is_last = i == self.agents.len() - 1;
+                if board.get_snake(agent.id()).is_eliminated() {
+                    continue;
+                }
+                let is_last = board.is_last_snake(agent.id());
                 // Store the board before the move.
                 let prior_board = board.clone();
                 let move_p = agent.get_best_move_with_policy(board.clone());
@@ -422,18 +504,20 @@ impl Trainer {
                     break;
                 }
 
-                // Every 20 moves or so throw a food in.
-                if random::<u32>().is_multiple_of(20) {
+                // Spawn food at most once per full turn (~5% chance).
+                if is_last && random::<u32>().is_multiple_of(20) {
                     board.add_food();
                 }
             }
+            turns += 1;
         }
         match state {
             crate::board::EndState::Winner(winner) => {
                 move_logger.log_win(&winner);
             }
             crate::board::EndState::Playing => {
-                panic!("Ended in non-terminal state")
+                println!("Reached max turn limit ({}), recording tie", MAX_GAME_TURNS);
+                move_logger.log_tie();
             }
             crate::board::EndState::Tie => {
                 println!("Ended in a tie");
@@ -463,10 +547,17 @@ impl Trainer {
     }
 
     pub fn online_train(&mut self) {
-        for _ in 0..self.config.batches {
+        for batch_idx in 0..self.config.batches {
             self.play_batch();
-            // Train on the move data collected during the batch.
-            let _ = self.train();
+            // Train on the move data collected during the batch and surface any error.
+            if let Err(err) = self.train() {
+                eprintln!(
+                    "Training failed after batch {}: {}",
+                    batch_idx + 1,
+                    err
+                );
+                break;
+            }
         }
     }
 
@@ -675,17 +766,43 @@ mod tests {
     fn test_agent_id() {
         let board = get_board().board;
         let snake_id = board.snakes[0].id.clone();
-        let evaluator = Arc::new(Mutex::new(
-            crate::montecarlo::evaulator::RREvaulator::new(std::rc::Rc::new(
+        let evaluator: Arc<dyn Evaluator> = Arc::new(
+            crate::montecarlo::evaulator::RREvaulator::new(Arc::new(
                 crate::montecarlo::tree::SnakeTracker::new(&board),
             )),
-        ));
+        );
 
-        let nn_agent = NNAgent::new(snake_id.clone(), evaluator);
+        let nn_agent = NNAgent::new(
+            snake_id.clone(),
+            evaluator,
+            MonteCarloConfig::default(),
+        );
         assert_eq!(nn_agent.id(), snake_id);
 
         let basic_agent = BasicAgent::new(snake_id.clone());
         assert_eq!(basic_agent.id(), snake_id);
+    }
+
+    #[test]
+    fn test_randomize_starting_board() {
+        let board = get_board().board;
+        let mut randomized = randomize_starting_board(&board);
+        assert_eq!(randomized.snakes.len(), board.snakes.len());
+        assert_ne!(randomized.snakes[0].head, randomized.snakes[1].head);
+        assert_eq!(randomized.food.len(), 1);
+        for s in &randomized.snakes {
+            assert_eq!(s.body.len(), 3);
+            assert_eq!(s.length, 3);
+            assert_eq!(s.health, 100);
+            assert_ne!(s.body[0], s.body[1]);
+            assert_ne!(s.body[1], s.body[2]);
+        }
+        // Moving snake 0 on turn 0 must not prematurely eliminate snake 1.
+        let id0 = randomized.snakes[0].id.clone();
+        let valid0 = randomized.get_valid_moves(&id0);
+        assert!(!valid0.is_empty());
+        randomized.execute(&id0, valid0[0], false);
+        assert!(!randomized.snakes[1].is_eliminated());
     }
 
     // Critical test: Verify that board states are logged BEFORE the move is executed
