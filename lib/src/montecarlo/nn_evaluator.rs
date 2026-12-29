@@ -1313,10 +1313,14 @@ impl CommonModel {
                 // Terminal outcomes strictly dominate near game end; bounded positional
                 // advantage (Voronoi + length + pocket safety) guides open mid-game play.
                 let discount = gamma.powi(log.turns_to_end as i32);
-                let terminal_outcome = match &log.winner {
-                    Some(winner) if *winner == log.player => 1.0_f32,
-                    Some(_) => -1.0_f32,
-                    None => 0.0_f32,
+                let terminal_outcome = if let Some(v) = log.outcome_value {
+                    v
+                } else {
+                    match &log.winner {
+                        Some(winner) if *winner == log.player => 1.0_f32,
+                        Some(_) => -1.0_f32,
+                        None => 0.0_f32,
+                    }
                 };
                 let shaped = terminal_outcome * discount
                     + (1.0 - discount) * (shaping_scale * pos_values[i]);
@@ -2442,6 +2446,7 @@ mod test {
             winner: Some(game_state.board.snakes[0].id.clone()),
             policy: tree_best_moves.1,
             turns_to_end: 0,
+            outcome_value: None,
         };
 
         let model = evaulator.model.read().unwrap();

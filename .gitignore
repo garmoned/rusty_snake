@@ -4,3 +4,4 @@
 !/data/models/
 /data/models/*
 !/data/models/basic.safetensor
+!/data/models/standard.safetensor

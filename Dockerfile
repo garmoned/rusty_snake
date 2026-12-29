@@ -21,5 +21,6 @@ WORKDIR /app
 COPY --from=builder /app/target/release/snake_server /usr/local/bin/snake_server
 COPY Rocket.toml ./Rocket.toml
 COPY data/models/basic.safetensor ./data/models/basic.safetensor
+COPY data/models/standard.safetensor ./data/models/standard.safetensor
 
 CMD ["snake_server"]

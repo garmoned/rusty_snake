@@ -31,6 +31,9 @@ pub struct MoveLog {
     // Number of turns remaining from this move until game end (0 = final turn).
     #[serde(default)]
     pub turns_to_end: u32,
+    // Optional explicit terminal value in [-1, 1] (used for 3+/4-player placement rewards).
+    #[serde(default)]
+    pub outcome_value: Option<f32>,
 }
 pub enum Dir {
     RIGHT,
@@ -178,6 +181,7 @@ impl MoveLogger {
             policy,
             // Temporarily store the move's turn; converted to `turns_to_end` on game finish.
             turns_to_end: turn,
+            outcome_value: None,
         });
     }
 
@@ -218,6 +222,102 @@ impl MoveLogger {
             .unwrap_or(0);
         for mv in &mut self.current_game {
             mv.turns_to_end = final_turn.saturating_sub(mv.turns_to_end);
+        }
+        let game = std::mem::take(&mut self.current_game);
+        self.push_to_buffer(game);
+        self.games_played += 1.0;
+    }
+
+    /// Computes placement-shaped terminal values in `[-1.0, 1.0]` for 3+ player
+    /// games (e.g. 4-player Standard: 1st=+1.0, 2nd=+0.10, 3rd=-0.45, 4th=-1.0),
+    /// averaging shared rank slots on simultaneous eliminations and setting
+    /// per-snake `turns_to_end` relative to each snake's own final turn.
+    pub fn log_multiplayer_finish(
+        &mut self,
+        winner: Option<&str>,
+        elim_turns: &HashMap<String, u32>,
+        all_snake_ids: &[String],
+    ) {
+        let n = all_snake_ids.len();
+        if n <= 2 {
+            match winner {
+                Some(w) => self.log_win(w),
+                None => self.log_tie(),
+            }
+            return;
+        }
+
+        let final_turn = self
+            .current_game
+            .iter()
+            .map(|m| m.turns_to_end)
+            .max()
+            .unwrap_or(0);
+
+        // Build rank score table: index 0 = 1st place, index n-1 = last place.
+        let mut rank_scores: Vec<f32> = if n == 4 {
+            vec![1.0, 0.10, -0.45, -1.0]
+        } else if n == 3 {
+            vec![1.0, -0.15, -1.0]
+        } else {
+            (0..n)
+                .map(|r| 1.0 - 2.0 * (r as f32) / ((n - 1) as f32))
+                .collect()
+        };
+        if winner.is_none() {
+            // Mutual death among top survivors: still reward outliving earlier
+            // eliminations, but well below an outright win (+1.0).
+            rank_scores[0] = 0.20;
+        }
+
+        // Order snakes from best survival to worst: outright winner first, then
+        // descending elimination turn (later elimination = better placement).
+        let mut ranked: Vec<(&str, u32)> = all_snake_ids
+            .iter()
+            .map(|id| {
+                let key = if winner == Some(id.as_str()) {
+                    u32::MAX
+                } else {
+                    *elim_turns.get(id).unwrap_or(&(final_turn + 1))
+                };
+                (id.as_str(), key)
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1));
+
+        let mut snake_values: HashMap<String, f32> = HashMap::with_capacity(n);
+        let mut i = 0;
+        while i < n {
+            let mut j = i + 1;
+            while j < n && ranked[j].1 == ranked[i].1 {
+                j += 1;
+            }
+            let avg_score: f32 =
+                rank_scores[i..j].iter().sum::<f32>() / (j - i) as f32;
+            for k in i..j {
+                snake_values.insert(ranked[k].0.to_string(), avg_score);
+            }
+            i = j;
+        }
+
+        for mv in &mut self.current_game {
+            mv.winner = winner.map(|w| w.to_string());
+            mv.outcome_value = snake_values.get(&mv.player).copied();
+            // Discount relative to THIS snake's own final turn so early eliminations
+            // receive full terminal credit on the turn that killed them.
+            let snake_end = elim_turns
+                .get(&mv.player)
+                .copied()
+                .unwrap_or(final_turn)
+                .min(final_turn);
+            mv.turns_to_end = snake_end.saturating_sub(mv.turns_to_end);
+        }
+
+        if let Some(w) = winner {
+            self.winners.insert(
+                w.to_owned(),
+                self.winners.get(w).unwrap_or(&0.0) + 1.0,
+            );
         }
         let game = std::mem::take(&mut self.current_game);
         self.push_to_buffer(game);
@@ -322,6 +422,9 @@ impl Agent for BasicAgent {
             board.clone(),
             starting_snake.clone(),
         );
+        // Keep the benchmark baseline fixed as pure rollout SM-MCTS.
+        tree.set_fpu_reduction(0.0);
+        tree.set_root_trap_guard(false);
         tree.get_best_move_with_policy()
     }
 }
@@ -382,9 +485,10 @@ fn randomize_starting_board(template: &Board) -> Board {
     }
 
     let mut used: Vec<Coord> = Vec::with_capacity(board.snakes.len() * 3);
+    let mut heads: Vec<Coord> = Vec::with_capacity(board.snakes.len());
     for snake in &mut board.snakes {
         let mut placed = None;
-        for _ in 0..100 {
+        for attempt in 0..160 {
             let hx = rng.random_range(2..width - 2);
             let hy = rng.random_range(2..height - 2);
             let dir =
@@ -400,12 +504,17 @@ fn randomize_starting_board(template: &Board) -> Board {
                     y: hy - 2 * dir.0,
                 },
             ];
-            if segs.iter().all(|c| !used.contains(c)) {
+            let head_ok = attempt >= 100
+                || heads.iter().all(|h| {
+                    (h.x - hx).abs() + (h.y - hy).abs() >= 3
+                });
+            if head_ok && segs.iter().all(|c| !used.contains(c)) {
                 placed = Some(segs);
                 break;
             }
         }
         if let Some(segs) = placed {
+            heads.push(segs[0].clone());
             used.extend(segs.iter().cloned());
             snake.head = segs[0].clone();
             snake.body = segs;
@@ -526,6 +635,22 @@ impl Trainer {
                 ))
             })?;
             println!("Loaded existing weights from {}", weight_path);
+        } else if let Ok(init_path) = std::env::var("INIT_MODEL_PATH") {
+            if !init_path.is_empty() && Path::new(&init_path).exists() {
+                // Warm-start a new checkpoint (e.g. standard.safetensor) from an
+                // existing checkpoint (e.g. basic.safetensor) without modifying it.
+                training_model.load_weights(&init_path)?;
+                evaluator.load_weights(&init_path).map_err(|e| {
+                    candle_core::Error::Msg(format!(
+                        "Failed to load init evaluator weights: {}",
+                        e
+                    ))
+                })?;
+                println!(
+                    "Warm-started from {} (will save new checkpoints to {})",
+                    init_path, weight_path
+                );
+            }
         }
         let optimiser = training_model.get_optimizer()?;
 
@@ -591,6 +716,9 @@ impl Trainer {
         let mut board = randomize_starting_board(&self.init_board);
         let mut state = board.get_endstate();
         let mut turns = 0;
+        let all_snake_ids: Vec<String> =
+            board.snakes.iter().map(|s| s.id.clone()).collect();
+        let mut elim_turns: HashMap<String, u32> = HashMap::new();
         while !state.is_terminal() && turns < MAX_GAME_TURNS {
             // Snapshot the start-of-turn board so every snake chooses simultaneously
             // from a clean turn boundary without seeing earlier snakes' moves.
@@ -624,6 +752,12 @@ impl Trainer {
                 .collect();
             state = board.execute_turn(&move_refs);
 
+            for s in &board.snakes {
+                if s.is_eliminated() && !elim_turns.contains_key(&s.id) {
+                    elim_turns.insert(s.id.clone(), turns as u32);
+                }
+            }
+
             // Official Battlesnake standard/duels food rules: minimumFood=1, foodSpawnChance=15%.
             if !state.is_terminal()
                 && (board.food.is_empty() || random::<u32>() % 100 < 15)
@@ -632,12 +766,24 @@ impl Trainer {
             }
             turns += 1;
         }
-        match &state {
-            crate::board::EndState::Winner(winner) => {
-                move_logger.log_win(winner);
-            }
-            crate::board::EndState::Playing | crate::board::EndState::Tie => {
-                move_logger.log_tie();
+        if all_snake_ids.len() >= 3 {
+            let winner_opt = match &state {
+                crate::board::EndState::Winner(w) => Some(w.as_str()),
+                _ => None,
+            };
+            move_logger.log_multiplayer_finish(
+                winner_opt,
+                &elim_turns,
+                &all_snake_ids,
+            );
+        } else {
+            match &state {
+                crate::board::EndState::Winner(winner) => {
+                    move_logger.log_win(winner);
+                }
+                crate::board::EndState::Playing | crate::board::EndState::Tie => {
+                    move_logger.log_tie();
+                }
             }
         }
         state
@@ -975,6 +1121,7 @@ mod tests {
                 },
             ],
             turns_to_end: 0,
+            outcome_value: None,
         };
 
         assert_eq!(move_log.policy_prior(Dir::RIGHT), 0.4);
@@ -994,6 +1141,7 @@ mod tests {
             winner: Some(snake_id.clone()),
             policy: vec![],
             turns_to_end: 0,
+            outcome_value: None,
         };
 
         let winner_index = move_log.get_winner_index();
@@ -1011,6 +1159,7 @@ mod tests {
             winner: None,
             policy: vec![],
             turns_to_end: 0,
+            outcome_value: None,
         };
 
         assert!(move_log.get_winner_index().is_none());
@@ -1297,5 +1446,46 @@ mod tests {
 
         // Buffer should be capped at RB_SIZE
         assert_eq!(logger.buffer.len(), RB_SIZE);
+    }
+
+    #[test]
+    fn test_multiplayer_placement_outcomes_and_per_snake_turns_to_end() {
+        let board = get_board().board;
+        let mut logger = MoveLogger::new();
+        let ids = vec![
+            "s0".to_string(),
+            "s1".to_string(),
+            "s2".to_string(),
+            "s3".to_string(),
+        ];
+
+        // s3 dies on turn 10, s1 & s2 die simultaneously on turn 40, s0 wins on turn 40.
+        logger.log_move_at_turn("s3", &board, vec![], 9);
+        logger.log_move_at_turn("s3", &board, vec![], 10);
+        logger.log_move_at_turn("s1", &board, vec![], 35);
+        logger.log_move_at_turn("s2", &board, vec![], 40);
+        logger.log_move_at_turn("s0", &board, vec![], 40);
+
+        let mut elims = HashMap::new();
+        elims.insert("s3".to_string(), 10);
+        elims.insert("s1".to_string(), 40);
+        elims.insert("s2".to_string(), 40);
+        logger.log_multiplayer_finish(Some("s0"), &elims, &ids);
+
+        assert_eq!(logger.buffer.len(), 5);
+        // s3 (4th place) gets -1.0 and turns_to_end relative to turn 10 (1 and 0, not 31 and 30).
+        assert_eq!(logger.buffer[0].outcome_value, Some(-1.0));
+        assert_eq!(logger.buffer[0].turns_to_end, 1);
+        assert_eq!(logger.buffer[1].outcome_value, Some(-1.0));
+        assert_eq!(logger.buffer[1].turns_to_end, 0);
+        // s1 & s2 tied for 2nd/3rd -> average of (+0.10, -0.45) = -0.175.
+        let tied_v = logger.buffer[2].outcome_value.unwrap();
+        assert!((tied_v - (-0.175)).abs() < 1e-5, "got {}", tied_v);
+        assert_eq!(logger.buffer[2].turns_to_end, 5);
+        assert!((logger.buffer[3].outcome_value.unwrap() - (-0.175)).abs() < 1e-5);
+        assert_eq!(logger.buffer[3].turns_to_end, 0);
+        // s0 (1st place) gets +1.0.
+        assert_eq!(logger.buffer[4].outcome_value, Some(1.0));
+        assert_eq!(logger.buffer[4].turns_to_end, 0);
     }
 }

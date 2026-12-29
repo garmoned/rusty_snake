@@ -80,16 +80,42 @@ impl SnakeActionStats {
         }
     }
 
-    /// Selects an action slot `0..num_actions` using decoupled PUCT (AlphaZero SM-MCTS).
+    /// Selects an action slot `0..num_actions` using decoupled PUCT with
+    /// KataGo-style First Play Urgency (FPU):
+    /// `fpu = clamp(parent_q - fpu_reduction * sqrt(visited_policy), -1, 1)`.
     #[inline]
-    pub(crate) fn select_action(&self, parent_sims: f64) -> usize {
+    pub(crate) fn select_action(
+        &self,
+        parent_sims: f64,
+        fpu_reduction: f64,
+    ) -> usize {
         let sqrt_parent = parent_sims.max(1.0).sqrt();
+
+        // Compute empirical parent Q and visited prior mass for FPU.
+        let mut total_n: i32 = 0;
+        let mut total_v: f64 = 0.0;
+        let mut visited_prior: f64 = 0.0;
+        for i in 0..self.num_actions {
+            if self.visits[i] > 0 {
+                total_n += self.visits[i];
+                total_v += self.total_value[i];
+                visited_prior += self.priors[i];
+            }
+        }
+        let fpu_q = if total_n > 0 && fpu_reduction > 0.0 {
+            let parent_q = total_v / total_n as f64;
+            (parent_q - fpu_reduction * visited_prior.clamp(0.0, 1.0).sqrt())
+                .clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+
         let mut best_idx = 0;
         let mut best_score = f64::NEG_INFINITY;
         for i in 0..self.num_actions {
             let n = self.visits[i] as f64;
             let q = if self.visits[i] == 0 {
-                0.0
+                fpu_q
             } else {
                 self.total_value[i] / n
             };

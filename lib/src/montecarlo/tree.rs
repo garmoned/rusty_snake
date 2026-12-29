@@ -45,6 +45,8 @@ pub struct Tree {
     temperature: f64,
     exploration_noise: f64,
     tie_contempt: f64,
+    fpu_reduction: f64,
+    root_trap_guard: bool,
 }
 
 pub struct SnakeTracker {
@@ -138,6 +140,9 @@ impl Tree {
             exploration_noise: config.exploration_noise,
             tie_contempt: utils::read_env("MCTS_TIE_CONTEMPT", 0.25_f64)
                 .clamp(0.0, 0.9),
+            fpu_reduction: utils::read_env("MCTS_FPU_REDUCTION", 0.0_f64)
+                .clamp(0.0, 1.0),
+            root_trap_guard: utils::read_env("MCTS_ROOT_TRAP_GUARD", 0usize) != 0,
         }
     }
 
@@ -174,6 +179,90 @@ impl Tree {
     /// Sets the zero-sum tie contempt penalty in `[0.0, 0.9]`.
     pub fn set_tie_contempt(&mut self, contempt: f64) {
         self.tie_contempt = contempt.clamp(0.0, 0.9);
+    }
+
+    /// Sets the internal-node First Play Urgency (FPU) reduction in `[0.0, 1.0]`.
+    pub fn set_fpu_reduction(&mut self, fpu_reduction: f64) {
+        self.fpu_reduction = fpu_reduction.clamp(0.0, 1.0);
+    }
+
+    /// Enables or disables the root time-aware space trap prior guard.
+    pub fn set_root_trap_guard(&mut self, enabled: bool) {
+        self.root_trap_guard = enabled;
+    }
+
+    /// Softly down-weights root moves for `snake_idx` that collapse time-aware
+    /// parity-adjusted reachable space below the snake's own length while a
+    /// safer move exists. Never bans any move (only scales prior down to >= 2%)
+    /// so MCTS can still choose a smaller pocket if open moves lose H2H.
+    fn apply_root_trap_guard(
+        board: &FastBoard,
+        snake_idx: usize,
+        valid_dirs: &[u8; 4],
+        count: usize,
+        priors: &mut [f64; 4],
+    ) {
+        if count <= 1 || snake_idx >= board.num_snakes as usize {
+            return;
+        }
+        let my_len = board.snakes[snake_idx].len as u32;
+        if my_len < 3 {
+            return;
+        }
+
+        let mut spaces = [0u32; 4];
+        let mut max_space: u32 = 0;
+        for i in 0..count {
+            let mut stepped = *board;
+            stepped.execute_turn(&[(snake_idx, valid_dirs[i])]);
+            if !stepped.snakes[snake_idx].alive {
+                spaces[i] = 0;
+                continue;
+            }
+            let new_head = stepped.snakes[snake_idx].head();
+            if (new_head as usize) >= 128 {
+                spaces[i] = 0;
+                continue;
+            }
+            let sched = stepped.vacate_schedule();
+            let (_dist, reachable) =
+                stepped.time_aware_bfs(1u128 << new_head, &sched);
+            let eff = stepped.parity_effective_space(reachable, new_head);
+            spaces[i] = eff;
+            if eff > max_space {
+                max_space = eff;
+            }
+        }
+
+        // Only adjust if there is a meaningful space contrast among legal moves.
+        if max_space == 0 {
+            return;
+        }
+        let safe_threshold = my_len.min(max_space);
+        let has_tight_move = (0..count).any(|i| spaces[i] < safe_threshold);
+        if !has_tight_move {
+            return;
+        }
+
+        let mut sum = 0.0_f64;
+        for i in 0..count {
+            let sp = spaces[i];
+            let factor = if sp >= safe_threshold {
+                1.0
+            } else if sp == 0 {
+                0.02
+            } else {
+                let r = sp as f64 / safe_threshold as f64;
+                0.08 + 0.92 * r * r
+            };
+            priors[i] *= factor;
+            sum += priors[i];
+        }
+        if sum > 0.0 {
+            for i in 0..count {
+                priors[i] /= sum;
+            }
+        }
     }
 
     /// Total simulations accumulated at the current root node.
@@ -408,6 +497,20 @@ impl Tree {
                 }
             }
 
+            if node_idx == 0
+                && snake_idx == self.target_snake_idx
+                && self.root_trap_guard
+                && count > 1
+            {
+                Self::apply_root_trap_guard(
+                    &board,
+                    snake_idx,
+                    &valid_dirs,
+                    count,
+                    &mut priors,
+                );
+            }
+
             // Mix Dirichlet(1.0) exploration noise at root for the target snake during self-play.
             if add_root_noise
                 && p_idx == 0
@@ -496,11 +599,18 @@ impl Tree {
 
             let parent_sims = self.nodes[curr].sims as f64;
             let num_snakes = self.nodes[curr].snake_stats.len();
+            // Use gentle FPU at root so close candidate moves still get explored,
+            // and full FPU at deeper nodes to focus search on critical lines.
+            let fpu_red = if curr == 0 {
+                self.fpu_reduction * 0.4
+            } else {
+                self.fpu_reduction
+            };
             let mut chosen = [0u8; MAX_SNAKES];
             let mut key: u64 = 0;
             for p in 0..num_snakes {
-                let a =
-                    self.nodes[curr].snake_stats[p].select_action(parent_sims);
+                let a = self.nodes[curr].snake_stats[p]
+                    .select_action(parent_sims, fpu_red);
                 key |= (a as u64) << (2 * p);
                 chosen[p] = a as u8;
             }
@@ -1217,6 +1327,80 @@ mod test {
             tree.select_best_deterministic(),
             Some(utils::UP),
             "visit tie (10 vs 10) must break by higher Q-value (+0.4 vs -0.3)"
+        );
+    }
+
+    #[test]
+    fn test_fpu_and_root_trap_guard() {
+        use crate::models::Coord;
+
+        // 1) FPU test: in a losing node (parent_q = -0.60), a tiny-prior unvisited
+        // action should NOT outscore the visited -0.60 line via fake 0.0 Q-value.
+        let st = SnakeActionStats {
+            snake_idx: 0,
+            dir_idxs: [utils::UP_IDX as u8, utils::DOWN_IDX as u8, 0, 0],
+            priors: [0.95, 0.05, 0.0, 0.0],
+            visits: [10, 0, 0, 0],
+            total_value: [-6.0, 0.0, 0.0, 0.0],
+            num_actions: 2,
+        };
+        assert_eq!(
+            st.select_action(10.0, 0.25),
+            0,
+            "with FPU, losing node must keep focusing on high-prior line instead of 0.05 junk move"
+        );
+
+        // 2) Root trap guard test: Snake 0 (len 7) at (1,1) surrounded on right/down
+        // can step LEFT into 1-cell dead-end pocket (0,1) -> (0,0) (eff_space=1)
+        // OR UP into wide-open board (1,2). Root trap guard must strongly favor UP.
+        let mut board = get_board().board;
+        board.food.clear();
+        board.snakes[0].head = Coord { x: 1, y: 1 };
+        board.snakes[0].body = vec![
+            Coord { x: 1, y: 1 },
+            Coord { x: 2, y: 1 },
+            Coord { x: 2, y: 0 },
+            Coord { x: 3, y: 0 },
+            Coord { x: 4, y: 0 },
+            Coord { x: 5, y: 0 },
+            Coord { x: 6, y: 0 },
+        ];
+        board.snakes[0].length = 7;
+        board.snakes[0].health = 100;
+        board.snakes[0].eliminated_cause = None;
+
+        // Place enemy body along (0,2), (0,3), (1,0) so LEFT enters a tiny 2-cell dead end.
+        board.snakes[1].head = Coord { x: 0, y: 2 };
+        board.snakes[1].body = vec![
+            Coord { x: 0, y: 2 },
+            Coord { x: 0, y: 3 },
+            Coord { x: 0, y: 4 },
+            Coord { x: 1, y: 4 },
+            Coord { x: 2, y: 4 },
+        ];
+        board.snakes[1].length = 5;
+        board.snakes[1].health = 100;
+        board.snakes[1].eliminated_cause = None;
+
+        let fast = FastBoard::try_from_board(&board).unwrap();
+        let (valid_dirs, cnt) = fast.valid_moves(0);
+        let mut priors = [0.0; 4];
+        for i in 0..cnt {
+            priors[i] = 1.0 / cnt as f64;
+        }
+        Tree::apply_root_trap_guard(&fast, 0, &valid_dirs, cnt, &mut priors);
+
+        let up_slot = (0..cnt)
+            .find(|&i| valid_dirs[i] == utils::UP_IDX as u8)
+            .expect("UP should be valid");
+        let left_slot = (0..cnt)
+            .find(|&i| valid_dirs[i] == utils::LEFT_IDX as u8)
+            .expect("LEFT should be valid");
+        assert!(
+            priors[up_slot] > priors[left_slot] * 3.0,
+            "root trap guard should heavily favor open UP ({:.3}) over pocket LEFT ({:.3})",
+            priors[up_slot],
+            priors[left_slot]
         );
     }
 }
