@@ -2,23 +2,31 @@ steps:
   # Retrieve a container image to use the cache of.
   - name: "gcr.io/cloud-builders/docker"
     entrypoint: "bash"
-    args: ["-c", "docker pull gcr.io/$PROJECT_ID/rustysnake:latest || exit 0"]
+    args:
+      [
+        "-c",
+        "docker pull us-west2-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/rustysnake:latest || exit 0",
+      ]
   # Build the container image
   - name: "gcr.io/cloud-builders/docker"
     args:
       [
         "build",
         "-t",
-        "gcr.io/$PROJECT_ID/rustysnake:$COMMIT_SHA",
+        "us-west2-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/rustysnake:$COMMIT_SHA",
         "-t",
-        "gcr.io/$PROJECT_ID/rustysnake:latest",
+        "us-west2-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/rustysnake:latest",
         "--cache-from",
-        "gcr.io/$PROJECT_ID/rustysnake:latest",
+        "us-west2-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/rustysnake:latest",
         ".",
       ]
-  # Push the container image to Container Registry
+  # Push the container image to Artifact Registry
   - name: "gcr.io/cloud-builders/docker"
-    args: ["push", "gcr.io/$PROJECT_ID/rustysnake:$COMMIT_SHA"]
+    args:
+      [
+        "push",
+        "us-west2-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/rustysnake:$COMMIT_SHA",
+      ]
   # Deploy container image to Cloud Run
   - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
     entrypoint: gcloud
@@ -27,11 +35,11 @@ steps:
       - "deploy"
       - "rustysnake"
       - "--image"
-      - "gcr.io/$PROJECT_ID/rustysnake:$COMMIT_SHA"
+      - "us-west2-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/rustysnake:$COMMIT_SHA"
       - "--region"
       - "us-west2"
       - "--update-env-vars"
-      - "ENGINE=monte_carlo,MONTE_CARLO_EVALUATOR=neural,MODEL_PATH=./data/models/basic.safetensor,MONTE_CARLO_MAX_DURATION=380,MONTE_CARLO_ITERATIONS=6000,NUM_TREES=1"
+      - "ENGINE=monte_carlo,MONTE_CARLO_EVALUATOR=neural,MODEL_PATH=./data/models/basic.safetensor,MONTE_CARLO_MAX_DURATION=300,MONTE_CARLO_ITERATIONS=6000,NUM_TREES=1"
   # Deploy to secondary instance for standard games.
   - name: "gcr.io/google.com/cloudsdktool/cloud-sdk"
     entrypoint: gcloud
@@ -40,11 +48,11 @@ steps:
       - "deploy"
       - "rustysnake-standard"
       - "--image"
-      - "gcr.io/$PROJECT_ID/rustysnake:$COMMIT_SHA"
+      - "us-west2-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/rustysnake:$COMMIT_SHA"
       - "--region"
       - "us-west2"
       - "--update-env-vars"
-      - "ENGINE=monte_carlo,MONTE_CARLO_EVALUATOR=neural,MODEL_PATH=./data/models/basic.safetensor,MONTE_CARLO_MAX_DURATION=380,MONTE_CARLO_ITERATIONS=6000,NUM_TREES=1"
+      - "ENGINE=monte_carlo,MONTE_CARLO_EVALUATOR=neural,MODEL_PATH=./data/models/basic.safetensor,MONTE_CARLO_MAX_DURATION=300,MONTE_CARLO_ITERATIONS=6000,NUM_TREES=1"
 images:
-  - "gcr.io/$PROJECT_ID/rustysnake:$COMMIT_SHA"
-  - "gcr.io/$PROJECT_ID/rustysnake:latest"
+  - "us-west2-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/rustysnake:$COMMIT_SHA"
+  - "us-west2-docker.pkg.dev/$PROJECT_ID/cloud-run-source-deploy/rustysnake:latest"
