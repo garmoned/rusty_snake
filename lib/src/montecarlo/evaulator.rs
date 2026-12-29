@@ -1,9 +1,15 @@
 use std::sync::Arc;
 
 use rand::seq::SliceRandom;
+use rand::Rng;
 use serde::{Deserialize, Serialize};
 
-use crate::{models::Board, montecarlo::tree::SnakeTracker, utils};
+use crate::{
+    fast_board::{FastBoard, FastEndState, MAX_SNAKES},
+    models::Board,
+    montecarlo::tree::SnakeTracker,
+    utils,
+};
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct MovePolicy {
@@ -88,9 +94,71 @@ pub trait Evaluator: Send + Sync {
         grouped
     }
 
+    // Evaluates a batch of `(FastBoard, alive_snake_indices)` entries directly on
+    // bitboard states without cloning `Board` or `String` IDs.
+    // Returns per-board, per-snake `([p_up, p_down, p_left, p_right], value)` tuples.
+    fn evaluate_fast_simultaneous_batch(
+        &self,
+        items: &[(&FastBoard, &[usize])],
+        snake_ids: &[String],
+    ) -> Vec<Vec<([f32; 4], f32)>> {
+        if items.is_empty() {
+            return Vec::new();
+        }
+        let boards: Vec<Board> =
+            items.iter().map(|&(fb, _)| fb.to_board(snake_ids)).collect();
+        let id_vecs: Vec<Vec<String>> = items
+            .iter()
+            .map(|&(_, idxs)| {
+                idxs.iter()
+                    .map(|&i| {
+                        snake_ids
+                            .get(i)
+                            .cloned()
+                            .unwrap_or_else(|| format!("snake_{}", i))
+                    })
+                    .collect()
+            })
+            .collect();
+        let ref_items: Vec<(&Board, &[String])> = boards
+            .iter()
+            .zip(id_vecs.iter())
+            .map(|(b, ids)| (b, ids.as_slice()))
+            .collect();
+        self.evaluate_simultaneous_batch(&ref_items)
+            .into_iter()
+            .map(|per_board| {
+                per_board
+                    .into_iter()
+                    .map(|(pol, val)| {
+                        let mut probs = [0.0_f32; 4];
+                        for mp in pol {
+                            if mp.dir == utils::UP {
+                                probs[utils::UP_IDX] = mp.p as f32;
+                            } else if mp.dir == utils::DOWN {
+                                probs[utils::DOWN_IDX] = mp.p as f32;
+                            } else if mp.dir == utils::LEFT {
+                                probs[utils::LEFT_IDX] = mp.p as f32;
+                            } else if mp.dir == utils::RIGHT {
+                                probs[utils::RIGHT_IDX] = mp.p as f32;
+                            }
+                        }
+                        (probs, val)
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
     // Preferred leaf batch size for MCTS virtual-loss batching (1 = unbatched).
     fn preferred_leaf_batch_size(&self) -> usize {
         1
+    }
+
+    // Whether evaluations of identical board states are deterministic and safe
+    // to cache in MCTS's Zobrist transposition table.
+    fn is_deterministic(&self) -> bool {
+        false
     }
 }
 
@@ -104,10 +172,50 @@ impl RREvaulator {
     pub fn new(snake_tracker: Arc<SnakeTracker>) -> Self {
         Self { snake_tracker }
     }
+
+    fn rollout_fast(board: &FastBoard) -> FastEndState {
+        const MAX_ROLLOUT_TURNS: usize = 500;
+        let mut sim = *board;
+        let mut end_state = sim.end_state();
+        let mut rng = rand::thread_rng();
+        let mut turns = 0;
+        let mut moves = [(0usize, 0u8); MAX_SNAKES];
+
+        while !end_state.is_terminal() && turns < MAX_ROLLOUT_TURNS {
+            let mut m_cnt = 0;
+            for s in 0..sim.num_snakes as usize {
+                if !sim.snakes[s].alive {
+                    continue;
+                }
+                let (valid, cnt) = sim.valid_moves(s);
+                let dir_idx = if cnt > 0 {
+                    valid[rng.gen_range(0..cnt)]
+                } else {
+                    utils::UP_IDX as u8
+                };
+                moves[m_cnt] = (s, dir_idx);
+                m_cnt += 1;
+            }
+            end_state = sim.execute_turn(&moves[..m_cnt]);
+            turns += 1;
+        }
+        end_state
+    }
 }
 
 impl Evaluator for RREvaulator {
     fn predict_winner(&self, board: &Board, _current_snake: &str) -> String {
+        if let Some(fast) = FastBoard::try_from_board(board) {
+            return match Self::rollout_fast(&fast) {
+                FastEndState::Winner(idx) => board
+                    .snakes
+                    .get(idx as usize)
+                    .map(|s| s.id.clone())
+                    .unwrap_or_else(|| "Tie".to_string()),
+                FastEndState::Tie | FastEndState::Playing => "Tie".to_string(),
+            };
+        }
+
         const MAX_ROLLOUT_TURNS: usize = 500;
         let mut board_copy = board.clone();
         let mut end_state = board_copy.get_endstate();
@@ -159,6 +267,32 @@ impl Evaluator for RREvaulator {
                             -1.0
                         };
                         (uniform.clone(), v)
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn evaluate_fast_simultaneous_batch(
+        &self,
+        items: &[(&FastBoard, &[usize])],
+        _snake_ids: &[String],
+    ) -> Vec<Vec<([f32; 4], f32)>> {
+        const UNIFORM: [f32; 4] = [0.25, 0.25, 0.25, 0.25];
+        items
+            .iter()
+            .map(|&(fb, idxs)| {
+                let end = Self::rollout_fast(fb);
+                idxs.iter()
+                    .map(|&s_idx| {
+                        let v = match end {
+                            FastEndState::Winner(w) if w as usize == s_idx => {
+                                1.0
+                            }
+                            FastEndState::Winner(_) => -1.0,
+                            FastEndState::Tie | FastEndState::Playing => 0.0,
+                        };
+                        (UNIFORM, v)
                     })
                     .collect()
             })

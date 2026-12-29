@@ -1,12 +1,20 @@
 use crate::{
+    fast_board::FastBoard,
     models::{Board, Coord},
     utils,
 };
 use std::collections::VecDeque;
 
-// TODO: Optimize this to floodfill for each snake
-// so we don't have to floodfill multiple times per scoring
+// Uses zero-allocation u128 bitboard dilation for standard boards (<=128 cells),
+// falling back to VecDeque BFS for oversized non-standard boards.
 pub fn floodfill(board: &Board, snake_id: &str) -> usize {
+    if let Some(fast) = FastBoard::try_from_board(board) {
+        if let Some(idx) = board.snakes.iter().position(|s| s.id == snake_id) {
+            return fast.static_floodfill(idx);
+        }
+        return 0;
+    }
+
     let width = board.width as usize;
     let height = board.height as usize;
     let width_i32 = board.width();

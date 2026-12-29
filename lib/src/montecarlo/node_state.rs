@@ -1,34 +1,47 @@
-use super::tree::Dir;
-use crate::board::EndState;
-use crate::models::Board;
-use crate::montecarlo::evaulator::MovePolicy;
+use crate::fast_board::{FastBoard, FastEndState, MAX_SNAKES};
 
 /// Outcome values propagated from a leaf back to the root in Simultaneous-Move MCTS.
+/// Stored inline with zero heap allocations.
 pub(crate) enum BackpropOutcome {
-    /// Terminal win: `winner` receives +1.0, all other snakes receive -1.0.
-    Winner(String),
-    /// Terminal tie: all snakes receive 0.0.
-    Tie,
+    /// Terminal win: `winner` index receives +1.0, all other snakes receive -1.0.
+    Winner(u8),
+    /// Terminal tie with zero-sum contempt: `target_idx` receives `-contempt`,
+    /// opponents receive `+contempt`. This discourages coin-flip equal-length
+    /// H2H ties in even/winning positions while still preferring a tie over a loss.
+    Tie { target_idx: usize, contempt: f64 },
     /// Non-terminal per-snake values in [-1, 1] for snakes alive at the leaf.
     /// Snakes eliminated before reaching the leaf receive -1.0.
-    PerSnake(Vec<(String, f64)>),
+    PerSnake {
+        values: [(usize, f64); MAX_SNAKES],
+        len: usize,
+    },
 }
 
 impl BackpropOutcome {
-    pub(crate) fn value_for(&self, snake_id: &str) -> f64 {
+    #[inline]
+    pub(crate) fn value_for(&self, snake_idx: usize) -> f64 {
         match self {
             BackpropOutcome::Winner(winner) => {
-                if winner == snake_id {
+                if *winner as usize == snake_idx {
                     1.0
                 } else {
                     -1.0
                 }
             }
-            BackpropOutcome::Tie => 0.0,
-            BackpropOutcome::PerSnake(values) => {
-                for (id, val) in values {
-                    if id == snake_id {
-                        return *val;
+            BackpropOutcome::Tie {
+                target_idx,
+                contempt,
+            } => {
+                if snake_idx == *target_idx {
+                    -*contempt
+                } else {
+                    *contempt
+                }
+            }
+            BackpropOutcome::PerSnake { values, len } => {
+                for &(idx, val) in &values[..*len] {
+                    if idx == snake_idx {
+                        return val;
                     }
                 }
                 // Snake was eliminated along this branch before reaching the leaf.
@@ -39,33 +52,41 @@ impl BackpropOutcome {
 }
 
 /// Decoupled per-action statistics for a single alive snake at a simultaneous-move node.
+/// Stored completely inline (at most 4 actions) with zero heap allocations.
 #[derive(Clone)]
 pub(crate) struct SnakeActionStats {
-    pub(crate) snake_id: String,
-    pub(crate) dirs: Vec<Dir>,
-    pub(crate) priors: Vec<f64>,
-    pub(crate) visits: Vec<i32>,
-    pub(crate) total_value: Vec<f64>,
+    pub(crate) snake_idx: usize,
+    pub(crate) dir_idxs: [u8; 4],
+    pub(crate) priors: [f64; 4],
+    pub(crate) visits: [i32; 4],
+    pub(crate) total_value: [f64; 4],
+    pub(crate) num_actions: usize,
 }
 
 impl SnakeActionStats {
-    pub(crate) fn new(snake_id: String, dirs: Vec<Dir>, priors: Vec<f64>) -> Self {
-        let n = dirs.len();
+    pub(crate) fn new(
+        snake_idx: usize,
+        dir_idxs: [u8; 4],
+        priors: [f64; 4],
+        num_actions: usize,
+    ) -> Self {
         Self {
-            snake_id,
-            dirs,
+            snake_idx,
+            dir_idxs,
             priors,
-            visits: vec![0; n],
-            total_value: vec![0.0; n],
+            visits: [0; 4],
+            total_value: [0.0; 4],
+            num_actions,
         }
     }
 
-    /// Selects an action index using decoupled PUCT (AlphaZero SM-MCTS).
+    /// Selects an action slot `0..num_actions` using decoupled PUCT (AlphaZero SM-MCTS).
+    #[inline]
     pub(crate) fn select_action(&self, parent_sims: f64) -> usize {
         let sqrt_parent = parent_sims.max(1.0).sqrt();
         let mut best_idx = 0;
         let mut best_score = f64::NEG_INFINITY;
-        for i in 0..self.dirs.len() {
+        for i in 0..self.num_actions {
             let n = self.visits[i] as f64;
             let q = if self.visits[i] == 0 {
                 0.0
@@ -86,10 +107,11 @@ impl SnakeActionStats {
 /// A synchronized start-of-turn Battlesnake board node in Simultaneous-Move MCTS.
 #[derive(Clone)]
 pub(crate) struct NodeState {
-    pub(crate) board_state: Board,
+    pub(crate) board: FastBoard,
+    pub(crate) zobrist: u64,
     pub(crate) expanded: bool,
     pub(crate) sims: i32,
-    pub(crate) terminal_state: Option<EndState>,
+    pub(crate) terminal_state: Option<FastEndState>,
     pub(crate) snake_stats: Vec<SnakeActionStats>,
     /// Lazily populated `(packed_joint_action_key, child_node_idx)` table.
     pub(crate) children: Vec<(u64, usize)>,
@@ -98,9 +120,11 @@ pub(crate) struct NodeState {
 impl NodeState {
     pub(crate) const C: f64 = 1.5;
 
-    pub(crate) fn new(board_state: Board, terminal_state: Option<EndState>) -> Self {
+    pub(crate) fn new(board: FastBoard, terminal_state: Option<FastEndState>) -> Self {
+        let zobrist = board.zobrist_hash();
         Self {
-            board_state,
+            board,
+            zobrist,
             expanded: false,
             sims: 0,
             terminal_state,
@@ -109,21 +133,15 @@ impl NodeState {
         }
     }
 
-    pub(crate) fn policy_per_move(policy_vec: &[MovePolicy], dir: (i32, i32)) -> f64 {
-        for p in policy_vec {
-            if p.dir == dir {
-                return p.p;
+    pub(crate) fn alive_snake_indices(&self) -> ([usize; MAX_SNAKES], usize) {
+        let mut out = [0usize; MAX_SNAKES];
+        let mut cnt = 0;
+        for i in 0..self.board.num_snakes as usize {
+            if self.board.snakes[i].alive {
+                out[cnt] = i;
+                cnt += 1;
             }
         }
-        0.0
-    }
-
-    pub(crate) fn alive_snake_ids(&self) -> Vec<String> {
-        self.board_state
-            .snakes
-            .iter()
-            .filter(|s| !s.is_eliminated())
-            .map(|s| s.id.clone())
-            .collect()
+        (out, cnt)
     }
 }

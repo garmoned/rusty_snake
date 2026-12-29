@@ -9,6 +9,7 @@ use serde_json::Value;
 use snake_lib::config::{Config, Engine, Evaluator as EvaluatorKind};
 use snake_lib::logic;
 use snake_lib::models::GameState;
+use snake_lib::montecarlo::cache::GameTreeCache;
 use snake_lib::montecarlo::evaulator::Evaluator;
 use snake_lib::montecarlo::nn_evaluator::BatchedNNEvaluator;
 use std::env;
@@ -19,6 +20,7 @@ use std::time::Duration;
 struct ServerState {
     config: Config,
     evaluator: Option<Arc<dyn Evaluator>>,
+    tree_cache: GameTreeCache,
 }
 
 #[get("/")]
@@ -43,17 +45,23 @@ fn handle_move(
     move_req: Json<GameState>,
     state: &State<ServerState>,
 ) -> Json<Value> {
-    let response = logic::get_move_with_state(
+    let response = logic::get_move_for_game(
+        Some(&move_req.game),
         &move_req.board,
         &move_req.you,
         &state.config,
         state.evaluator.clone(),
+        Some(&state.tree_cache),
     );
     Json(response)
 }
 
 #[post("/end", format = "json", data = "<end_req>")]
-fn handle_end(end_req: Json<GameState>) -> Status {
+fn handle_end(
+    end_req: Json<GameState>,
+    state: &State<ServerState>,
+) -> Status {
+    state.tree_cache.remove(&end_req.game.id);
     logic::end(&end_req.game, &end_req.turn, &end_req.board, &end_req.you);
 
     Status::Ok
@@ -113,7 +121,11 @@ fn rocket() -> _ {
     info!("Starting Battlesnake Server...");
 
     rocket::build()
-        .manage(ServerState { config, evaluator })
+        .manage(ServerState {
+            config,
+            evaluator,
+            tree_cache: GameTreeCache::default_server_cache(),
+        })
         .attach(AdHoc::on_response("Server ID Middleware", |_, res| {
             Box::pin(async move {
                 res.set_raw_header("Server", "Rusty_Snake");

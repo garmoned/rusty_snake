@@ -1,6 +1,7 @@
 pub mod board;
 #[cfg(feature = "server")]
 pub mod config;
+pub mod fast_board;
 pub mod floodfill;
 #[cfg(feature = "server")]
 pub mod learning;

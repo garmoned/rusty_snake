@@ -26,7 +26,7 @@ pub struct Multitree {
 }
 
 impl Multitree {
-    fn default_num_trees(config: &MonteCarloConfig) -> usize {
+    pub fn default_num_trees(config: &MonteCarloConfig) -> usize {
         // Neural MCTS already batches leaves and saturates CPU/GPU cores within a
         // single deep tree; default to 1 tree for neural (unless NUM_TREES is set)
         // and 10 trees for random rollouts.

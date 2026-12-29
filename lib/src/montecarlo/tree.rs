@@ -1,13 +1,13 @@
 use rand::Rng;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::Arc,
     time::{Duration, Instant},
 };
 
 use crate::{
-    board::EndState,
     config::MonteCarloConfig,
+    fast_board::{idx_to_dir, FastBoard, FastEndState, MAX_SNAKES},
     models::{Battlesnake, Board},
     montecarlo::{
         evaulator::{Evaluator, MovePolicy, RREvaulator},
@@ -20,17 +20,31 @@ use super::node_state::{BackpropOutcome, NodeState, SnakeActionStats};
 
 pub type Dir = (i32, i32);
 
-/// Simultaneous-Move Monte Carlo Tree Search (Decoupled PUCT).
-/// Every node represents a synchronized start-of-turn Battlesnake board; all
-/// alive snakes select actions simultaneously and transition via `execute_turn`.
+const MAX_EVAL_CACHE_ENTRIES: usize = 32_768;
+
+#[derive(Clone)]
+struct CachedEval {
+    board: FastBoard,
+    /// Per-snake-index evaluation `([p_up, p_down, p_left, p_right], value)`.
+    per_snake: [([f32; 4], f32); MAX_SNAKES],
+    alive_mask: u8,
+}
+
+/// Simultaneous-Move Monte Carlo Tree Search (Decoupled PUCT) backed by a `Copy`
+/// bitboard `FastBoard`, Zobrist evaluation cache, and cross-turn subtree reuse.
 pub struct Tree {
     nodes: Vec<NodeState>,
-    target_snake_id: String,
+    snake_ids: Vec<String>,
+    target_snake_idx: usize,
     evaluator: Arc<dyn Evaluator>,
+    eval_cache: HashMap<u64, CachedEval>,
+    cache_hits: u64,
+    cache_misses: u64,
     iterations: i64,
     max_duration: u64,
     temperature: f64,
     exploration_noise: f64,
+    tie_contempt: f64,
 }
 
 pub struct SnakeTracker {
@@ -88,15 +102,21 @@ impl Tree {
         starting_snake: Battlesnake,
         evaluator: Arc<dyn Evaluator>,
     ) -> Self {
-        let starting_snake_id = starting_snake.id.clone();
         utils::fix_snake_order(&mut starting_board, starting_snake);
-        let end_state = starting_board.get_endstate();
+        let snake_ids: Vec<String> = starting_board
+            .snakes
+            .iter()
+            .map(|s| s.id.clone())
+            .collect();
+        let fast_board = FastBoard::try_from_board(&starting_board)
+            .expect("Board exceeds FastBoard limits (max 128 cells, 8 snakes)");
+        let end_state = fast_board.end_state();
         let terminal = if end_state.is_terminal() {
             Some(end_state)
         } else {
             None
         };
-        let root = NodeState::new(starting_board, terminal);
+        let root = NodeState::new(fast_board, terminal);
         let capacity = if config.iterations > 0 {
             (config.iterations as usize).min(16_384)
         } else {
@@ -106,12 +126,18 @@ impl Tree {
         nodes.push(root);
         Self {
             nodes,
-            target_snake_id: starting_snake_id,
+            snake_ids,
+            target_snake_idx: 0,
             evaluator,
+            eval_cache: HashMap::new(),
+            cache_hits: 0,
+            cache_misses: 0,
             iterations: config.iterations,
             max_duration: config.max_duration,
             temperature: config.temperature,
             exploration_noise: config.exploration_noise,
+            tie_contempt: utils::read_env("MCTS_TIE_CONTEMPT", 0.35_f64)
+                .clamp(0.0, 0.9),
         }
     }
 
@@ -140,37 +166,245 @@ impl Tree {
         Self::new_with_evaulator(config, starting_board, starting_snake, evaluator)
     }
 
+    /// Updates the wall-clock search budget (e.g. from `game.timeout`).
+    pub fn set_max_duration(&mut self, max_duration_ms: u64) {
+        self.max_duration = max_duration_ms;
+    }
+
+    /// Sets the zero-sum tie contempt penalty in `[0.0, 0.9]`.
+    pub fn set_tie_contempt(&mut self, contempt: f64) {
+        self.tie_contempt = contempt.clamp(0.0, 0.9);
+    }
+
+    /// Total simulations accumulated at the current root node.
+    pub fn root_sims(&self) -> i32 {
+        self.nodes.first().map(|n| n.sims).unwrap_or(0)
+    }
+
+    /// Number of Zobrist evaluation cache hits across this tree's lifetime.
+    pub fn cache_hits(&self) -> u64 {
+        self.cache_hits
+    }
+
+    /// Number of Zobrist evaluation cache misses across this tree's lifetime.
+    pub fn cache_misses(&self) -> u64 {
+        self.cache_misses
+    }
+
+    /// Advances the tree to `next_board` for the next turn of the same game.
+    ///
+    /// If `next_board` matches an existing direct child of the current root
+    /// (verified via Zobrist hash + exact `FastBoard::matches_state`), re-roots
+    /// and compacts that subtree so all accumulated visits, Q-values, and
+    /// Zobrist evaluations carry over. Returns `true` on subtree hit.
+    pub fn advance_to_board(&mut self, next_board: &Board) -> bool {
+        let Some(next_fast) =
+            FastBoard::try_from_board_with_order(next_board, &self.snake_ids)
+        else {
+            self.reset_root_from_board(next_board);
+            return false;
+        };
+
+        let next_hash = next_fast.zobrist_hash();
+
+        // Already at this exact board state.
+        if !self.nodes.is_empty()
+            && self.nodes[0].zobrist == next_hash
+            && self.nodes[0].board.matches_state(&next_fast)
+        {
+            return true;
+        }
+
+        // Check direct children of current root for an exact match.
+        if !self.nodes.is_empty() {
+            let matched_child = self.nodes[0]
+                .children
+                .iter()
+                .map(|&(_, child_idx)| child_idx)
+                .find(|&child_idx| {
+                    let child = &self.nodes[child_idx];
+                    child.zobrist == next_hash
+                        && child.board.matches_state(&next_fast)
+                });
+
+            if let Some(child_idx) = matched_child {
+                self.compact_from(child_idx);
+                return true;
+            }
+        }
+
+        // Cache miss (e.g. new food spawned or opponent played an unvisited move).
+        // Reset the tree root while retaining bounded Zobrist evaluations.
+        let end_state = next_fast.end_state();
+        let terminal = if end_state.is_terminal() {
+            Some(end_state)
+        } else {
+            None
+        };
+        self.nodes.clear();
+        self.nodes.push(NodeState::new(next_fast, terminal));
+        false
+    }
+
+    fn reset_root_from_board(&mut self, next_board: &Board) {
+        let target_id = self
+            .snake_ids
+            .get(self.target_snake_idx)
+            .cloned()
+            .unwrap_or_default();
+        let mut board_ordered = next_board.clone();
+        if let Some(target_snake) =
+            board_ordered.snakes.iter().find(|s| s.id == target_id).cloned()
+        {
+            utils::fix_snake_order(&mut board_ordered, target_snake);
+        }
+        self.snake_ids = board_ordered
+            .snakes
+            .iter()
+            .map(|s| s.id.clone())
+            .collect();
+        self.target_snake_idx = 0;
+        if let Some(fast) = FastBoard::try_from_board(&board_ordered) {
+            let end_state = fast.end_state();
+            let terminal = if end_state.is_terminal() {
+                Some(end_state)
+            } else {
+                None
+            };
+            self.nodes.clear();
+            self.nodes.push(NodeState::new(fast, terminal));
+        }
+        self.eval_cache.clear();
+    }
+
+    /// Re-roots the arena at `new_root`, compacting only reachable nodes so memory
+    /// stays bounded over long games.
+    fn compact_from(&mut self, new_root: usize) {
+        let old_len = self.nodes.len();
+        let mut old_to_new = vec![usize::MAX; old_len];
+        let mut order: Vec<usize> = Vec::new();
+        let mut q = VecDeque::new();
+
+        old_to_new[new_root] = 0;
+        order.push(new_root);
+        q.push_back(new_root);
+
+        while let Some(old_idx) = q.pop_front() {
+            for &(_, child_old) in &self.nodes[old_idx].children {
+                if old_to_new[child_old] == usize::MAX {
+                    old_to_new[child_old] = order.len();
+                    order.push(child_old);
+                    q.push_back(child_old);
+                }
+            }
+        }
+
+        let mut old_nodes = std::mem::take(&mut self.nodes);
+        let dummy = NodeState::new(old_nodes[new_root].board, None);
+        let mut new_nodes = Vec::with_capacity(order.len());
+
+        for old_idx in order {
+            let mut node = std::mem::replace(&mut old_nodes[old_idx], dummy.clone());
+            for (_, child_ref) in &mut node.children {
+                *child_ref = old_to_new[*child_ref];
+            }
+            new_nodes.push(node);
+        }
+
+        self.nodes = new_nodes;
+    }
+
+    fn lookup_cached_eval(
+        &mut self,
+        node_idx: usize,
+        alive_idxs: &[usize],
+    ) -> Option<([([f32; 4], f32); MAX_SNAKES], usize)> {
+        if !self.evaluator.is_deterministic() {
+            return None;
+        }
+        let node = &self.nodes[node_idx];
+        if let Some(entry) = self.eval_cache.get(&node.zobrist) {
+            if entry.board.matches_state(&node.board) {
+                let mut out = [([0.0_f32; 4], 0.0_f32); MAX_SNAKES];
+                for (slot, &s_idx) in alive_idxs.iter().enumerate() {
+                    if (entry.alive_mask & (1u8 << s_idx)) == 0 {
+                        return None;
+                    }
+                    out[slot] = entry.per_snake[s_idx];
+                }
+                self.cache_hits += 1;
+                return Some((out, alive_idxs.len()));
+            }
+        }
+        None
+    }
+
+    fn store_cached_eval(
+        &mut self,
+        board: &FastBoard,
+        zobrist: u64,
+        alive_idxs: &[usize],
+        per_snake_eval: &[([f32; 4], f32)],
+    ) {
+        if !self.evaluator.is_deterministic() {
+            return;
+        }
+        if self.eval_cache.len() >= MAX_EVAL_CACHE_ENTRIES {
+            self.eval_cache.clear();
+        }
+        let mut per_snake = [([0.0_f32; 4], 0.0_f32); MAX_SNAKES];
+        let mut alive_mask = 0u8;
+        for (&s_idx, &ev) in alive_idxs.iter().zip(per_snake_eval.iter()) {
+            if s_idx < MAX_SNAKES {
+                per_snake[s_idx] = ev;
+                alive_mask |= 1u8 << s_idx;
+            }
+        }
+        self.eval_cache.insert(
+            zobrist,
+            CachedEval {
+                board: *board,
+                per_snake,
+                alive_mask,
+            },
+        );
+    }
+
     fn expand_node_with_policies(
         &mut self,
         node_idx: usize,
-        alive_ids: &[String],
-        policies: &[Vec<MovePolicy>],
+        alive_idxs: &[usize],
+        policies: &[[f32; 4]],
         add_root_noise: bool,
     ) {
-        let mut stats = Vec::with_capacity(alive_ids.len());
-        for (p_idx, (snake_id, policy_pred)) in
-            alive_ids.iter().zip(policies.iter()).enumerate()
+        let mut stats = Vec::with_capacity(alive_idxs.len());
+        let board = self.nodes[node_idx].board;
+
+        for (p_idx, (&snake_idx, policy_probs)) in
+            alive_idxs.iter().zip(policies.iter()).enumerate()
         {
-            let mut valid_moves =
-                self.nodes[node_idx].board_state.get_valid_moves(snake_id);
-            if valid_moves.is_empty() {
-                valid_moves.push(utils::UP);
+            let (mut valid_dirs, mut count) = board.valid_moves(snake_idx);
+            if count == 0 {
+                valid_dirs[0] = utils::UP_IDX as u8;
+                count = 1;
             }
 
-            let mut priors: Vec<f64> = valid_moves
-                .iter()
-                .map(|&dir| NodeState::policy_per_move(policy_pred, dir))
-                .collect();
+            let mut priors = [0.0_f64; 4];
+            let mut prior_sum = 0.0_f64;
+            for i in 0..count {
+                let p = policy_probs[valid_dirs[i] as usize].max(0.0) as f64;
+                priors[i] = p;
+                prior_sum += p;
+            }
 
-            let prior_sum: f64 = priors.iter().sum();
             if prior_sum > 0.0 {
-                for p in &mut priors {
-                    *p /= prior_sum;
+                for i in 0..count {
+                    priors[i] /= prior_sum;
                 }
             } else {
-                let uniform = 1.0 / priors.len() as f64;
-                for p in &mut priors {
-                    *p = uniform;
+                let uniform = 1.0 / count as f64;
+                for i in 0..count {
+                    priors[i] = uniform;
                 }
             }
 
@@ -178,25 +412,25 @@ impl Tree {
             if add_root_noise
                 && p_idx == 0
                 && self.exploration_noise > 0.0
-                && priors.len() > 1
+                && count > 1
             {
                 let mut rng = rand::thread_rng();
-                let mut noise: Vec<f64> = (0..priors.len())
-                    .map(|_| -rng.gen_range(1e-6_f64..1.0_f64).ln())
-                    .collect();
-                let noise_sum: f64 = noise.iter().sum();
+                let mut noise = [0.0_f64; 4];
+                let mut noise_sum = 0.0_f64;
+                for i in 0..count {
+                    let n = -rng.gen_range(1e-6_f64..1.0_f64).ln();
+                    noise[i] = n;
+                    noise_sum += n;
+                }
                 let eps = self.exploration_noise.clamp(0.0, 1.0);
-                for (p, n) in priors.iter_mut().zip(noise.iter_mut()) {
-                    *p = (1.0 - eps) * *p + eps * (*n / noise_sum);
+                for i in 0..count {
+                    priors[i] = (1.0 - eps) * priors[i] + eps * (noise[i] / noise_sum);
                 }
             }
 
-            stats.push(SnakeActionStats::new(
-                snake_id.clone(),
-                valid_moves,
-                priors,
-            ));
+            stats.push(SnakeActionStats::new(snake_idx, valid_dirs, priors, count));
         }
+
         self.nodes[node_idx].snake_stats = stats;
         self.nodes[node_idx].expanded = true;
     }
@@ -205,28 +439,52 @@ impl Tree {
         if self.nodes[0].terminal_state.is_some() {
             return;
         }
-        let alive_ids = self.nodes[0].alive_snake_ids();
-        if alive_ids.is_empty() {
+        // If this root was reused from the previous turn, keep its warm visit counts.
+        if self.nodes[0].expanded {
             return;
         }
+        let (alive_arr, alive_cnt) = self.nodes[0].alive_snake_indices();
+        if alive_cnt == 0 {
+            return;
+        }
+        let alive_slice = &alive_arr[..alive_cnt];
+
+        if let Some((cached, cnt)) = self.lookup_cached_eval(0, alive_slice) {
+            let mut policies = [[0.0_f32; 4]; MAX_SNAKES];
+            for i in 0..cnt {
+                policies[i] = cached[i].0;
+            }
+            self.expand_node_with_policies(0, alive_slice, &policies[..cnt], true);
+            return;
+        }
+
         let eval_out = {
-            let items = [(&self.nodes[0].board_state, alive_ids.as_slice())];
-            self.evaluator.evaluate_simultaneous_batch(&items)
+            let items = [(&self.nodes[0].board, alive_slice)];
+            self.evaluator
+                .evaluate_fast_simultaneous_batch(&items, &self.snake_ids)
         };
-        let policies: Vec<Vec<MovePolicy>> = eval_out
-            .into_iter()
-            .next()
-            .unwrap()
-            .into_iter()
-            .map(|(p, _)| p)
-            .collect();
-        self.expand_node_with_policies(0, &alive_ids, &policies, true);
+        self.cache_misses += 1;
+        let per_snake_eval = &eval_out[0];
+        let root_board = self.nodes[0].board;
+        let root_hash = self.nodes[0].zobrist;
+        self.store_cached_eval(&root_board, root_hash, alive_slice, per_snake_eval);
+
+        let mut policies = [[0.0_f32; 4]; MAX_SNAKES];
+        for (i, &(p, _)) in per_snake_eval.iter().enumerate() {
+            policies[i] = p;
+        }
+        self.expand_node_with_policies(
+            0,
+            alive_slice,
+            &policies[..alive_cnt],
+            true,
+        );
     }
 
     /// Descends from root using decoupled PUCT for all alive snakes at each node,
-    /// lazily creating a child board via `execute_turn` on first visit to a joint action.
-    fn select_leaf(&mut self) -> (usize, Vec<(usize, Vec<usize>)>) {
-        let mut path: Vec<(usize, Vec<usize>)> = Vec::new();
+    /// lazily creating a child `FastBoard` via `execute_turn` on first visit.
+    fn select_leaf(&mut self) -> (usize, Vec<(usize, [u8; MAX_SNAKES], usize)>) {
+        let mut path: Vec<(usize, [u8; MAX_SNAKES], usize)> = Vec::new();
         let mut curr = 0;
 
         loop {
@@ -238,15 +496,15 @@ impl Tree {
 
             let parent_sims = self.nodes[curr].sims as f64;
             let num_snakes = self.nodes[curr].snake_stats.len();
-            let mut chosen = Vec::with_capacity(num_snakes);
+            let mut chosen = [0u8; MAX_SNAKES];
             let mut key: u64 = 0;
             for p in 0..num_snakes {
                 let a =
                     self.nodes[curr].snake_stats[p].select_action(parent_sims);
                 key |= (a as u64) << (2 * p);
-                chosen.push(a);
+                chosen[p] = a as u8;
             }
-            path.push((curr, chosen));
+            path.push((curr, chosen, num_snakes));
 
             if let Some(&(_, child_idx)) =
                 self.nodes[curr].children.iter().find(|&&(k, _)| k == key)
@@ -255,16 +513,14 @@ impl Tree {
                 continue;
             }
 
-            // Lazily execute the joint simultaneous turn to create the new child node.
-            let mut next_board = self.nodes[curr].board_state.clone();
-            let chosen_ref = &path.last().unwrap().1;
-            let moves: Vec<(&str, Dir)> = self.nodes[curr]
-                .snake_stats
-                .iter()
-                .enumerate()
-                .map(|(p, st)| (st.snake_id.as_str(), st.dirs[chosen_ref[p]]))
-                .collect();
-            let end_state = next_board.execute_turn(&moves);
+            // Lazily execute the joint simultaneous turn on a Copy FastBoard (zero heap alloc).
+            let mut next_board = self.nodes[curr].board;
+            let mut moves = [(0usize, 0u8); MAX_SNAKES];
+            for p in 0..num_snakes {
+                let st = &self.nodes[curr].snake_stats[p];
+                moves[p] = (st.snake_idx, st.dir_idxs[chosen[p] as usize]);
+            }
+            let end_state = next_board.execute_turn(&moves[..num_snakes]);
             let terminal = if end_state.is_terminal() {
                 Some(end_state)
             } else {
@@ -279,14 +535,15 @@ impl Tree {
 
     fn apply_virtual_loss(
         &mut self,
-        path: &[(usize, Vec<usize>)],
+        path: &[(usize, [u8; MAX_SNAKES], usize)],
         delta_sims: i32,
         delta_v: f64,
     ) {
-        for (node_idx, chosen) in path {
-            let node = &mut self.nodes[*node_idx];
+        for &(node_idx, chosen, num_snakes) in path {
+            let node = &mut self.nodes[node_idx];
             node.sims += delta_sims;
-            for (p, &a) in chosen.iter().enumerate() {
+            for p in 0..num_snakes {
+                let a = chosen[p] as usize;
                 node.snake_stats[p].visits[a] += delta_sims;
                 node.snake_stats[p].total_value[a] += delta_v;
             }
@@ -295,51 +552,109 @@ impl Tree {
 
     fn back_prop(
         &mut self,
-        path: &[(usize, Vec<usize>)],
+        path: &[(usize, [u8; MAX_SNAKES], usize)],
         outcome: &BackpropOutcome,
     ) {
-        for (node_idx, chosen) in path {
-            let node = &mut self.nodes[*node_idx];
+        for &(node_idx, chosen, num_snakes) in path {
+            let node = &mut self.nodes[node_idx];
             node.sims += 1;
-            for (p, &a) in chosen.iter().enumerate() {
-                let v = outcome.value_for(&node.snake_stats[p].snake_id);
+            for p in 0..num_snakes {
+                let a = chosen[p] as usize;
+                let v = outcome.value_for(node.snake_stats[p].snake_idx);
                 node.snake_stats[p].visits[a] += 1;
                 node.snake_stats[p].total_value[a] += v;
             }
         }
     }
 
-    /// Selects up to `batch_k` leaves using virtual loss, evaluates all non-terminal
-    /// leaves simultaneously in a single batched call, expands them, and backpropagates.
+    fn build_outcome(
+        alive_idxs: &[usize],
+        raw_values: &[f64],
+    ) -> BackpropOutcome {
+        let mut values = [(0usize, 0.0_f64); MAX_SNAKES];
+        if alive_idxs.len() == 2 {
+            // In 2-player zero-sum games, symmetrize the two perspective values
+            // to halve variance and enforce exact zero-sum consistency.
+            let v0 = 0.5 * (raw_values[0] - raw_values[1]);
+            values[0] = (alive_idxs[0], v0);
+            values[1] = (alive_idxs[1], -v0);
+            BackpropOutcome::PerSnake { values, len: 2 }
+        } else {
+            let n = alive_idxs.len().min(MAX_SNAKES);
+            for i in 0..n {
+                values[i] = (alive_idxs[i], raw_values[i]);
+            }
+            BackpropOutcome::PerSnake { values, len: n }
+        }
+    }
+
+    /// Selects up to `batch_k` leaves using virtual loss, resolves Zobrist cache
+    /// hits immediately, evaluates cache-miss leaves in a single batched call,
+    /// expands them, and backpropagates.
     fn expand_tree_batched(&mut self, batch_k: usize) -> i64 {
-        let mut pending: Vec<(usize, Vec<String>, Vec<(usize, Vec<usize>)>)> =
-            Vec::with_capacity(batch_k);
+        let mut pending: Vec<(
+            usize,
+            [usize; MAX_SNAKES],
+            usize,
+            Vec<(usize, [u8; MAX_SNAKES], usize)>,
+        )> = Vec::with_capacity(batch_k);
         let mut completed: i64 = 0;
 
         for _ in 0..batch_k.max(1) {
             let (leaf_idx, path) = self.select_leaf();
-            if let Some(ref terminal) = self.nodes[leaf_idx].terminal_state {
+            if let Some(terminal) = self.nodes[leaf_idx].terminal_state {
                 let outcome = match terminal {
-                    EndState::Winner(winner) => {
-                        BackpropOutcome::Winner(winner.clone())
+                    FastEndState::Winner(winner) => BackpropOutcome::Winner(winner),
+                    FastEndState::Tie | FastEndState::Playing => {
+                        BackpropOutcome::Tie {
+                            target_idx: self.target_snake_idx,
+                            contempt: self.tie_contempt,
+                        }
                     }
-                    EndState::Tie => BackpropOutcome::Tie,
-                    EndState::Playing => BackpropOutcome::Tie,
                 };
                 self.back_prop(&path, &outcome);
                 completed += 1;
                 continue;
             }
 
-            if pending.iter().any(|(idx, _, _)| *idx == leaf_idx) {
+            if pending.iter().any(|(idx, _, _, _)| *idx == leaf_idx) {
                 // Already queued in this batch; flush now instead of double-evaluating.
                 break;
             }
 
-            let alive_ids = self.nodes[leaf_idx].alive_snake_ids();
-            if alive_ids.is_empty() {
-                self.nodes[leaf_idx].terminal_state = Some(EndState::Tie);
-                self.back_prop(&path, &BackpropOutcome::Tie);
+            let (alive_arr, alive_cnt) = self.nodes[leaf_idx].alive_snake_indices();
+            if alive_cnt == 0 {
+                self.nodes[leaf_idx].terminal_state = Some(FastEndState::Tie);
+                self.back_prop(
+                    &path,
+                    &BackpropOutcome::Tie {
+                        target_idx: self.target_snake_idx,
+                        contempt: self.tie_contempt,
+                    },
+                );
+                completed += 1;
+                continue;
+            }
+
+            // Zobrist evaluation cache check: skip NN forward pass on transpositions!
+            if let Some((cached, cnt)) =
+                self.lookup_cached_eval(leaf_idx, &alive_arr[..alive_cnt])
+            {
+                let mut policies = [[0.0_f32; 4]; MAX_SNAKES];
+                let mut raw_values = [0.0_f64; MAX_SNAKES];
+                for i in 0..cnt {
+                    policies[i] = cached[i].0;
+                    raw_values[i] = cached[i].1 as f64;
+                }
+                self.expand_node_with_policies(
+                    leaf_idx,
+                    &alive_arr[..cnt],
+                    &policies[..cnt],
+                    false,
+                );
+                let outcome =
+                    Self::build_outcome(&alive_arr[..cnt], &raw_values[..cnt]);
+                self.back_prop(&path, &outcome);
                 completed += 1;
                 continue;
             }
@@ -347,57 +662,53 @@ impl Tree {
             if batch_k > 1 {
                 self.apply_virtual_loss(&path, 1, -1.0);
             }
-            pending.push((leaf_idx, alive_ids, path));
+            pending.push((leaf_idx, alive_arr, alive_cnt, path));
         }
 
         if !pending.is_empty() {
             let batch_results = {
-                let items: Vec<(&Board, &[String])> = pending
+                let items: Vec<(&FastBoard, &[usize])> = pending
                     .iter()
-                    .map(|(idx, ids, _)| {
-                        (&self.nodes[*idx].board_state, ids.as_slice())
-                    })
+                    .map(|(idx, arr, cnt, _)| (&self.nodes[*idx].board, &arr[..*cnt]))
                     .collect();
-                self.evaluator.evaluate_simultaneous_batch(&items)
+                self.evaluator
+                    .evaluate_fast_simultaneous_batch(&items, &self.snake_ids)
             };
+            self.cache_misses += pending.len() as u64;
 
-            for ((leaf_idx, alive_ids, path), per_snake_eval) in
+            for ((leaf_idx, alive_arr, alive_cnt, path), per_snake_eval) in
                 pending.into_iter().zip(batch_results.into_iter())
             {
                 if batch_k > 1 {
                     self.apply_virtual_loss(&path, -1, 1.0);
                 }
 
-                let mut policies = Vec::with_capacity(per_snake_eval.len());
-                let mut raw_values = Vec::with_capacity(per_snake_eval.len());
-                for (pol, val) in per_snake_eval {
-                    policies.push(pol);
-                    raw_values.push(val as f64);
+                let alive_slice = &alive_arr[..alive_cnt];
+                let leaf_board = self.nodes[leaf_idx].board;
+                let leaf_hash = self.nodes[leaf_idx].zobrist;
+                self.store_cached_eval(
+                    &leaf_board,
+                    leaf_hash,
+                    alive_slice,
+                    &per_snake_eval,
+                );
+
+                let mut policies = [[0.0_f32; 4]; MAX_SNAKES];
+                let mut raw_values = [0.0_f64; MAX_SNAKES];
+                for (i, &(pol, val)) in per_snake_eval.iter().enumerate() {
+                    policies[i] = pol;
+                    raw_values[i] = val as f64;
                 }
 
                 self.expand_node_with_policies(
                     leaf_idx,
-                    &alive_ids,
-                    &policies,
+                    alive_slice,
+                    &policies[..alive_cnt],
                     false,
                 );
 
-                // In 2-player zero-sum games, symmetrize the two perspective values
-                // to halve variance and enforce exact zero-sum consistency.
-                let outcome = if alive_ids.len() == 2 {
-                    let v0 = 0.5 * (raw_values[0] - raw_values[1]);
-                    BackpropOutcome::PerSnake(vec![
-                        (alive_ids[0].clone(), v0),
-                        (alive_ids[1].clone(), -v0),
-                    ])
-                } else {
-                    BackpropOutcome::PerSnake(
-                        alive_ids
-                            .into_iter()
-                            .zip(raw_values.into_iter())
-                            .collect(),
-                    )
-                };
+                let outcome =
+                    Self::build_outcome(alive_slice, &raw_values[..alive_cnt]);
                 self.back_prop(&path, &outcome);
                 completed += 1;
             }
@@ -407,19 +718,17 @@ impl Tree {
     }
 
     fn target_root_stats(&self) -> Option<&SnakeActionStats> {
-        self.nodes[0]
+        self.nodes
+            .first()?
             .snake_stats
             .iter()
-            .find(|st| st.snake_id == self.target_snake_id)
+            .find(|st| st.snake_idx == self.target_snake_idx)
     }
 
     pub fn get_root_scores(&self) -> Vec<(Dir, i32)> {
         match self.target_root_stats() {
-            Some(st) => st
-                .dirs
-                .iter()
-                .zip(st.visits.iter())
-                .map(|(&d, &v)| (d, v))
+            Some(st) => (0..st.num_actions)
+                .map(|i| (idx_to_dir(st.dir_idxs[i]), st.visits[i]))
                 .collect(),
             None => Vec::new(),
         }
@@ -487,18 +796,16 @@ impl Tree {
         match self.target_root_stats() {
             Some(st) => {
                 let total_visits: f64 =
-                    st.visits.iter().map(|&v| v as f64).sum();
+                    (0..st.num_actions).map(|i| st.visits[i] as f64).sum();
                 let denom = if total_visits > 0.0 {
                     total_visits
                 } else {
                     1.0
                 };
-                st.dirs
-                    .iter()
-                    .zip(st.visits.iter())
-                    .map(|(&dir, &v)| MovePolicy {
-                        dir,
-                        p: v as f64 / denom,
+                (0..st.num_actions)
+                    .map(|i| MovePolicy {
+                        dir: idx_to_dir(st.dir_idxs[i]),
+                        p: st.visits[i] as f64 / denom,
                     })
                     .collect()
             }
@@ -556,6 +863,7 @@ mod test {
 
     use super::*;
     use crate::{
+        config::Evaluator as EvaluatorKind,
         test_utils::scenarios::{
             get_board, get_scenario, AVOID_DEATH_ADVANCED,
             AVOID_DEATH_GET_FOOD, AVOID_HEAD_TO_HEAD_DEATH, MULTI_SNAKE,
@@ -628,5 +936,171 @@ mod test {
             game_state.you,
         );
         assert_eq!(dir_to_string(tree.get_best_move()).is_empty(), false);
+    }
+
+    #[test]
+    fn test_subtree_reuse_and_zobrist_cache_across_turns() {
+        let game_state = get_board();
+        let mut board = game_state.board.clone();
+        let you = game_state.you.clone();
+        // Align test board with `you` (test_request.json has different coords in `you` vs `board.snakes[0]`).
+        utils::fix_snake_order(&mut board, you.clone());
+        let cfg = MonteCarloConfig {
+            iterations: 80,
+            max_duration: 0,
+            evaulator: EvaluatorKind::NEURAL,
+            temperature: 0.0,
+            exploration_noise: 0.0,
+        };
+        let eval: Arc<dyn Evaluator> = Arc::new(NNEvaulator::new().unwrap());
+        let mut tree = Tree::new_with_evaulator(cfg, board.clone(), you, eval);
+
+        let my_move = tree.get_best_move();
+        let my_id = board.snakes[0].id.clone();
+        let opp_id = board.snakes[1].id.clone();
+        let opp_valid = board.get_valid_moves(&opp_id);
+        let opp_move = opp_valid[0];
+
+        // Step board one turn without spawning food; tree should match its child subtree!
+        board.execute_turn(&[(&my_id, my_move), (&opp_id, opp_move)]);
+
+        let reused = tree.advance_to_board(&board);
+        assert!(reused, "expected exact child subtree hit on turn+1");
+        let carried_sims = tree.root_sims();
+        assert!(carried_sims > 0, "expected non-zero carried simulations");
+
+        // Second search builds on top of carried_sims.
+        let _next_move = tree.get_best_move();
+        assert!(tree.root_sims() > carried_sims);
+    }
+
+    #[test]
+    fn test_zobrist_cache_deduplicates_transpositions() {
+        // Deterministic dummy evaluator that counts calls.
+        struct CountingEval(std::sync::atomic::AtomicUsize);
+        impl Evaluator for CountingEval {
+            fn predict_winner(&self, _: &Board, s: &str) -> String {
+                s.to_string()
+            }
+            fn predict_value(&self, _: &Board, _: &str, _: &str) -> f32 {
+                0.0
+            }
+            fn predict_best_moves(&self, _: &Board, _: &str) -> Vec<MovePolicy> {
+                vec![]
+            }
+            fn is_deterministic(&self) -> bool {
+                true
+            }
+            fn evaluate_fast_simultaneous_batch(
+                &self,
+                items: &[(&FastBoard, &[usize])],
+                _: &[String],
+            ) -> Vec<Vec<([f32; 4], f32)>> {
+                self.0.fetch_add(items.len(), std::sync::atomic::Ordering::Relaxed);
+                items
+                    .iter()
+                    .map(|&(_, idxs)| {
+                        idxs.iter().map(|_| ([0.25, 0.25, 0.25, 0.25], 0.0)).collect()
+                    })
+                    .collect()
+            }
+        }
+
+        let game_state = get_board();
+        let eval = Arc::new(CountingEval(std::sync::atomic::AtomicUsize::new(0)));
+        let cfg = MonteCarloConfig {
+            iterations: 300,
+            max_duration: 0,
+            evaulator: EvaluatorKind::NEURAL,
+            temperature: 0.0,
+            exploration_noise: 0.0,
+        };
+        let mut tree = Tree::new_with_evaulator(
+            cfg,
+            game_state.board,
+            game_state.you,
+            eval.clone(),
+        );
+        tree.get_best_move();
+        assert!(
+            tree.cache_hits() > 0,
+            "expected Zobrist transposition hits during 300-iter grid search"
+        );
+    }
+
+    #[test]
+    fn test_tie_contempt_avoids_equal_length_h2h() {
+        use crate::models::Coord;
+        // Two equal-length (3) snakes facing each other across (5,5):
+        // Snake 0 at (4,5) moving RIGHT hits (5,5); Snake 1 at (6,5) moving LEFT hits (5,5).
+        // With neutral evaluator (val=0.0, uniform priors) and tie_contempt=0.35,
+        // Snake 0 should avoid stepping into the equal-length H2H square (5,5).
+        struct NeutralEval;
+        impl Evaluator for NeutralEval {
+            fn predict_winner(&self, _: &Board, s: &str) -> String {
+                s.to_string()
+            }
+            fn predict_value(&self, _: &Board, _: &str, _: &str) -> f32 {
+                0.0
+            }
+            fn predict_best_moves(&self, _: &Board, _: &str) -> Vec<MovePolicy> {
+                vec![]
+            }
+            fn is_deterministic(&self) -> bool {
+                true
+            }
+            fn evaluate_fast_simultaneous_batch(
+                &self,
+                items: &[(&FastBoard, &[usize])],
+                _: &[String],
+            ) -> Vec<Vec<([f32; 4], f32)>> {
+                items
+                    .iter()
+                    .map(|&(_, idxs)| {
+                        idxs.iter().map(|_| ([0.25, 0.25, 0.25, 0.25], 0.0)).collect()
+                    })
+                    .collect()
+            }
+        }
+
+        let mut board = get_board().board;
+        board.food.clear();
+        board.snakes[0].head = Coord { x: 4, y: 5 };
+        board.snakes[0].body = vec![
+            Coord { x: 4, y: 5 },
+            Coord { x: 3, y: 5 },
+            Coord { x: 2, y: 5 },
+        ];
+        board.snakes[0].length = 3;
+        board.snakes[0].health = 100;
+        board.snakes[0].eliminated_cause = None;
+
+        board.snakes[1].head = Coord { x: 6, y: 5 };
+        board.snakes[1].body = vec![
+            Coord { x: 6, y: 5 },
+            Coord { x: 7, y: 5 },
+            Coord { x: 8, y: 5 },
+        ];
+        board.snakes[1].length = 3;
+        board.snakes[1].health = 100;
+        board.snakes[1].eliminated_cause = None;
+
+        let you = board.snakes[0].clone();
+        let cfg = MonteCarloConfig {
+            iterations: 200,
+            max_duration: 0,
+            evaulator: EvaluatorKind::NEURAL,
+            temperature: 0.0,
+            exploration_noise: 0.0,
+        };
+        let mut tree =
+            Tree::new_with_evaulator(cfg, board, you, Arc::new(NeutralEval));
+        tree.set_tie_contempt(0.35);
+        let chosen = tree.get_best_move();
+        assert_ne!(
+            chosen,
+            utils::RIGHT,
+            "with tie contempt, equal-length snake should avoid contested H2H tile (5,5)"
+        );
     }
 }
