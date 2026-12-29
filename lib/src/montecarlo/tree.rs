@@ -1,4 +1,4 @@
-use rand::Rng;
+use rand::RngExt;
 use std::{
     collections::{HashMap, VecDeque},
     sync::Arc,
@@ -414,11 +414,11 @@ impl Tree {
                 && self.exploration_noise > 0.0
                 && count > 1
             {
-                let mut rng = rand::thread_rng();
+                let mut rng = rand::rng();
                 let mut noise = [0.0_f64; 4];
                 let mut noise_sum = 0.0_f64;
                 for i in 0..count {
-                    let n = -rng.gen_range(1e-6_f64..1.0_f64).ln();
+                    let n = -rng.random_range(1e-6_f64..1.0_f64).ln();
                     noise[i] = n;
                     noise_sum += n;
                 }
@@ -861,7 +861,7 @@ impl Tree {
                 .collect();
             let total: f64 = weights.iter().sum();
             if total > 0.0 {
-                let mut threshold = rand::thread_rng().gen_range(0.0..total);
+                let mut threshold = rand::rng().random_range(0.0..total);
                 for (m, w) in policy.iter().zip(weights.iter()) {
                     threshold -= *w;
                     if threshold <= 0.0 {

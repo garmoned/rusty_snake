@@ -8,7 +8,7 @@ use crate::{
 };
 use candle_nn::AdamW;
 use rand::seq::SliceRandom;
-use rand::{random, Rng};
+use rand::{random, RngExt};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::path::Path;
@@ -135,7 +135,7 @@ impl MoveLogger {
             return self.buffer.iter().cloned().collect();
         }
         let mut indices: Vec<usize> = (0..len).collect();
-        indices.shuffle(&mut rand::thread_rng());
+        indices.shuffle(&mut rand::rng());
         indices.truncate(max_samples);
         indices.into_iter().map(|i| self.buffer[i].clone()).collect()
     }
@@ -373,7 +373,7 @@ pub struct TrainerConfig {
 /// triggering stacked-body self-collision on turn 0.
 fn randomize_starting_board(template: &Board) -> Board {
     let mut board = template.clone();
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
     let width = board.width as i32;
     let height = board.height as i32;
 
@@ -385,9 +385,10 @@ fn randomize_starting_board(template: &Board) -> Board {
     for snake in &mut board.snakes {
         let mut placed = None;
         for _ in 0..100 {
-            let hx = rng.gen_range(2..width - 2);
-            let hy = rng.gen_range(2..height - 2);
-            let dir = utils::DIRECTIONS[rng.gen_range(0..utils::DIRECTIONS.len())];
+            let hx = rng.random_range(2..width - 2);
+            let hy = rng.random_range(2..height - 2);
+            let dir =
+                utils::DIRECTIONS[rng.random_range(0..utils::DIRECTIONS.len())];
             let segs = vec![
                 Coord { x: hx, y: hy },
                 Coord {

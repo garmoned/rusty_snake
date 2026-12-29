@@ -1,4 +1,4 @@
-use rand::seq::SliceRandom;
+use rand::seq::IndexedRandom;
 
 use crate::{
     models::{Battlesnake, Board, Coord},
@@ -36,7 +36,7 @@ impl EndState {
 impl Board {
     pub fn execute_random_move(&mut self, snake_id: &str) -> bool {
         let valid_moves = self.get_valid_moves(snake_id);
-        match valid_moves.choose(&mut rand::thread_rng()) {
+        match valid_moves.choose(&mut rand::rng()) {
             Some(&dir) => {
                 self.execute_dir(snake_id, dir);
                 true
@@ -76,7 +76,7 @@ impl Board {
             return;
         }
         let random_space =
-            empty_spaces.choose(&mut rand::thread_rng()).unwrap();
+            empty_spaces.choose(&mut rand::rng()).unwrap();
         self.food.push(random_space.clone());
     }
 

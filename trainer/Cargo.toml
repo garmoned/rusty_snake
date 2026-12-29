@@ -1,8 +1,7 @@
 [package]
 name = "snake_trainer"
 version = "1.0.0"
-edition = "2018"
-
+edition = "2021"
 readme = "README.md"
 keywords = ["battlesnake"]
 description = """
@@ -17,4 +16,4 @@ accelerate = ["snake_lib/accelerate"]
 
 [dependencies]
 snake_lib = { path = "../lib" }
-env_logger = "0.9.0"
+env_logger = { workspace = true }

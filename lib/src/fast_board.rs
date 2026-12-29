@@ -1047,7 +1047,7 @@ mod tests {
         get_board, get_scenario, AVOID_DEATH_ADVANCED, AVOID_DEATH_GET_FOOD,
         AVOID_HEAD_TO_HEAD_DEATH, AVOID_SELF_TRAP,
     };
-    use rand::{rngs::StdRng, seq::SliceRandom, SeedableRng};
+    use rand::{rngs::StdRng, seq::IndexedRandom, SeedableRng};
 
     fn assert_boards_match(board: &Board, fast: &FastBoard) {
         assert_eq!(board.width as u8, fast.width);

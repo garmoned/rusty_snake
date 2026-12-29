@@ -20,7 +20,7 @@ use candle_nn::ParamsAdamW;
 use candle_nn::VarBuilder;
 use candle_nn::VarMap;
 use rand::seq::SliceRandom;
-use rand::{thread_rng, Rng};
+use rand::RngExt;
 
 use crate::fast_board::{FastBoard, MAX_CELLS};
 use crate::learning::simulation::Dir;
@@ -1260,7 +1260,7 @@ impl CommonModel {
         let gamma = utils::read_env("TRAIN_VALUE_GAMMA", 0.96_f32);
         let value_weight = utils::read_env("TRAIN_VALUE_WEIGHT", 2.0_f64);
         let shaping_scale = utils::read_env("TRAIN_POS_SHAPING_SCALE", 1.0_f32);
-        let mut rng = thread_rng();
+        let mut rng = rand::rng();
 
         // Shuffle an index permutation instead of mutating `data` in place so
         // callers' replay buffers preserve FIFO eviction order.
@@ -1274,8 +1274,9 @@ impl CommonModel {
         for idx_chunk in indices.chunks(chunk_size) {
             // Apply a random D4 dihedral symmetry (0..8) to every training sample
             // for 8x effective data augmentation and rotation/reflection invariance.
-            let syms: Vec<usize> =
-                (0..idx_chunk.len()).map(|_| rng.gen_range(0..8)).collect();
+            let syms: Vec<usize> = (0..idx_chunk.len())
+                .map(|_| rng.random_range(0..8))
+                .collect();
 
             let items: Vec<(&Board, Option<&str>, usize)> = idx_chunk
                 .iter()

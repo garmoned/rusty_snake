@@ -69,7 +69,7 @@ fn handle_end(
 
 #[launch]
 fn rocket() -> _ {
-    dotenv::dotenv().ok();
+    dotenvy::dotenv().ok();
     if let Ok(port) = env::var("PORT") {
         env::set_var("ROCKET_PORT", &port);
     }

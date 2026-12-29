@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use rand::seq::SliceRandom;
-use rand::Rng;
+use rand::seq::IndexedRandom;
+use rand::RngExt;
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -177,7 +177,7 @@ impl RREvaulator {
         const MAX_ROLLOUT_TURNS: usize = 500;
         let mut sim = *board;
         let mut end_state = sim.end_state();
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let mut turns = 0;
         let mut moves = [(0usize, 0u8); MAX_SNAKES];
 
@@ -189,7 +189,7 @@ impl RREvaulator {
                 }
                 let (valid, cnt) = sim.valid_moves(s);
                 let dir_idx = if cnt > 0 {
-                    valid[rng.gen_range(0..cnt)]
+                    valid[rng.random_range(0..cnt)]
                 } else {
                     utils::UP_IDX as u8
                 };
@@ -219,7 +219,7 @@ impl Evaluator for RREvaulator {
         const MAX_ROLLOUT_TURNS: usize = 500;
         let mut board_copy = board.clone();
         let mut end_state = board_copy.get_endstate();
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let mut turns = 0;
 
         while !end_state.is_terminal() && turns < MAX_ROLLOUT_TURNS {
